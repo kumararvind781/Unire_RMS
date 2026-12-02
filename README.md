@@ -69,3 +69,4 @@ The updated PHP files have passed PHP syntax checks. Live database behaviour and
 - Dashboard and resource counts are grouped by Manager + Process and use distinct employee IDs so multiple TL mappings cannot multiply counts. A TL resource record is counted once in the Process stored on that employee record (for example, the separate TL resource Process K).
 - Back up the database and run `database/migration_ownership_model.sql` before deploying code changes.
 - Use `resource_audit.php` to review employee/master ownership consistency; it is read-only.
+# Unire_RMS
