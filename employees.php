@@ -1,0 +1,398 @@
+<?php
+require __DIR__ . '/includes/bootstrap.php';
+require_login();
+
+$user = current_user();
+$role = (string) ($user['role'] ?? '');
+$userId = (int) ($user['id'] ?? 0);
+
+$sql = "SELECT e.*,u.name AS manager_name FROM employees e LEFT JOIN users u ON u.id=e.manager_id WHERE 1=1";
+$args = [];
+// A Manager's active directory contains only Working and Bench employees.
+// Resigned employees are handed over to HR immediately and remain in HR history,
+// not in the Manager's team list or movement picker.
+if ($role === 'manager') {
+    $sql .= " AND e.status IN ('Working','Bench') AND COALESCE(e.exit_case,'Active')='Active'";
+}
+// Managers and Training Managers may view employees across all teams.
+// Editing remains restricted below to the employee's own team.
+$filterManager = (int)($_GET['manager_id'] ?? 0);
+$filterTl = trim((string)($_GET['tl_name'] ?? ''));
+$filterProcess = trim((string)($_GET['process_name'] ?? ''));
+$filterBilling = trim((string)($_GET['billing_type'] ?? ''));
+$sort = (string)($_GET['sort'] ?? 'manager_name');
+$dir = strtoupper((string)($_GET['dir'] ?? 'ASC')) === 'DESC' ? 'DESC' : 'ASC';
+$sortMap = ['name'=>'e.name','emp_code'=>'e.emp_code','doj'=>'e.doj','manager_name'=>'u.name','tl_name'=>'e.tl_name','designation'=>'e.designation','department'=>'e.department','process_name'=>'e.process_name','status'=>'e.status','billing_type'=>'e.billing_type'];
+if (!isset($sortMap[$sort])) $sort='manager_name';
+if ($filterManager > 0) { $sql .= " AND e.manager_id=?"; $args[]=$filterManager; }
+if ($filterTl !== '') { $sql .= " AND e.tl_name=?"; $args[]=$filterTl; }
+if ($filterProcess !== '') { $sql .= " AND e.process_name=?"; $args[]=$filterProcess; }
+if (!empty($_GET['q'])) {
+    $term = '%' . trim((string)$_GET['q']) . '%';
+    $sql .= " AND (e.name LIKE ? OR e.emp_code LIKE ? OR e.process_name LIKE ? OR e.process_code LIKE ? OR e.tl_name LIKE ? OR u.name LIKE ?)";
+    array_push($args,$term,$term,$term,$term,$term,$term);
+}
+if (!empty($_GET['status'])) { $sql .= " AND e.status=?"; $args[]=(string)$_GET['status']; }
+if ($filterBilling !== '') { $sql .= " AND e.billing_type=?"; $args[]=$filterBilling; }
+$sql .= " ORDER BY {$sortMap[$sort]} {$dir},e.name ASC";
+$s = $pdo->prepare($sql);
+$s->execute($args);
+$rows = $s->fetchAll(PDO::FETCH_ASSOC);
+
+// Data used by the quick Move popup. Source employee/Manager/TL/Process are prefilled;
+// the user only chooses the movement reason and destination team details.
+$quickTls = $pdo->query("SELECT id,tl_name,manager_id FROM tl_master WHERE is_active=1 ORDER BY tl_name")->fetchAll(PDO::FETCH_ASSOC);
+$quickProcesses = $pdo->query("SELECT p.id,p.process_name,p.process_code,m.tl_id FROM process_master p JOIN tl_process_mapping m ON m.process_id=p.id WHERE p.is_active=1 ORDER BY p.process_name")->fetchAll(PDO::FETCH_ASSOC);
+$quickTrainingManagers = $pdo->query("SELECT id,name FROM users WHERE role='training_manager' AND is_active=1 ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
+$quickManagers = $pdo->query("SELECT id,name FROM users WHERE role='manager' AND is_active=1 ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
+$quickFloors = $pdo->query("SELECT id,floor_code FROM floor_master WHERE is_active=1 ORDER BY floor_code")->fetchAll(PDO::FETCH_ASSOC);
+$quickBlocks = $pdo->query("SELECT id,floor_id,block_code FROM floor_blocks WHERE is_active=1 ORDER BY block_code")->fetchAll(PDO::FETCH_ASSOC);
+
+$filterManagers = $pdo->query("SELECT id,name FROM users WHERE role IN ('manager','training_manager') AND is_active=1 ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
+$tlSql="SELECT DISTINCT tl_name FROM employees WHERE tl_name IS NOT NULL AND TRIM(tl_name)<>''"; $tlArgs=[];
+if($filterManager>0){$tlSql.=' AND manager_id=?';$tlArgs[]=$filterManager;}
+$tlSql.=' ORDER BY tl_name';$tlStmt=$pdo->prepare($tlSql);$tlStmt->execute($tlArgs);$filterTls=$tlStmt->fetchAll(PDO::FETCH_COLUMN);
+$prSql="SELECT DISTINCT process_name FROM employees WHERE process_name IS NOT NULL AND TRIM(process_name)<>''"; $prArgs=[];
+if($filterManager>0){$prSql.=' AND manager_id=?';$prArgs[]=$filterManager;}
+if($filterTl!==''){$prSql.=' AND tl_name=?';$prArgs[]=$filterTl;}
+$prSql.=' ORDER BY process_name';$prStmt=$pdo->prepare($prSql);$prStmt->execute($prArgs);$filterProcesses=$prStmt->fetchAll(PDO::FETCH_COLUMN);
+
+$canMove = in_array($role, ['manager', 'training_manager', 'admin', 'super_admin', 'approver'], true);
+$canEditAny = in_array($role, ['admin', 'super_admin', 'hr'], true);
+
+layout_header('All Employees');
+?>
+<div class="content-card">
+    <form class="row g-2 mb-3" method="get">
+        <div class="col-lg-3"><input class="form-control" name="q" placeholder="Search name / EMP code / process / manager / TL" value="<?= e($_GET['q'] ?? '') ?>"></div>
+        <div class="col-lg-2"><select class="form-select" name="manager_id" onchange="this.form.submit()"><option value="">All Managers</option><?php foreach($filterManagers as $fm): ?><option value="<?= (int)$fm['id'] ?>" <?= $filterManager===(int)$fm['id']?'selected':'' ?>><?= e($fm['name']) ?></option><?php endforeach; ?></select></div>
+        <div class="col-lg-2"><select class="form-select" name="tl_name" onchange="this.form.submit()"><option value="">All TLs</option><?php foreach($filterTls as $ft): ?><option value="<?= e($ft) ?>" <?= $filterTl===$ft?'selected':'' ?>><?= e($ft) ?></option><?php endforeach; ?></select></div>
+        <div class="col-lg-2"><select class="form-select" name="process_name"><option value="">All Processes</option><?php foreach($filterProcesses as $fp): ?><option value="<?= e($fp) ?>" <?= $filterProcess===$fp?'selected':'' ?>><?= e($fp) ?></option><?php endforeach; ?></select></div>
+        <div class="col-lg-1"><select class="form-select" name="status"><option value="">Status</option><?php foreach (($role === 'manager' ? ['Working','Bench','Resigned'] : ($role === 'training_manager' ? ['Training'] : ['Working','Bench','Training','Resigned','Absconding','Long Leave','Left','Asked to Leave','Terminated'])) as $x): ?><option value="<?= e($x) ?>" <?= ($_GET['status'] ?? '') === $x ? 'selected' : '' ?>><?= e($x) ?></option><?php endforeach; ?></select></div>
+        <div class="col-lg-1"><select class="form-select" name="billing_type"><option value="">Billing</option><?php foreach(['Billable','Non-Billable','Management Resource'] as $bt): ?><option value="<?= e($bt) ?>" <?= $filterBilling===$bt?'selected':'' ?>><?= e($bt) ?></option><?php endforeach; ?></select></div>
+        <div class="col-lg-1 d-grid"><button class="btn btn-primary">Filter</button></div>
+        <div class="col-12 text-end"><a class="btn btn-outline-secondary btn-sm" href="employees.php">Clear</a></div>
+    </form>
+    <?php if (!empty($_GET['manager_id'])): ?>
+        <div class="mb-2"><a href="employees.php">&larr; Show all managers</a></div><?php endif; ?>
+    <div class="table-responsive">
+        <table class="table table-sm table-hover align-middle table-sortable">
+            <thead>
+                <tr>
+                    <th>Name / Code</th>
+                    <th>DOJ</th>
+                    <th>Manager</th>
+                    <th>TL</th>
+                    <th>Designation</th>
+                    <th>Department</th>
+                    <th>Process / Code</th>
+                    <th>Status</th>
+                    <th>Billing Type</th>
+                    <th>Eligibility</th>
+                    <th>Actions</th>
+                </tr>
+            </thead>
+            <tbody>
+                <?php foreach ($rows as $r):
+                    $isOwnTeam = (int) ($r['manager_id'] ?? 0) === $userId;
+                    $canEdit = $canEditAny || (in_array($role, ['manager', 'training_manager'], true) && $isOwnTeam);
+                    $viewData = [
+                        'Employee Code' => $r['emp_code'] ?? '',
+                        'Name' => $r['name'] ?? '',
+                        'Date of Joining' => $r['doj'] ?? '',
+                        'Billing Type' => $r['billing_type'] ?? '',
+                        'Manager' => $r['manager_name'] ?? '',
+                        'TL' => $r['tl_name'] ?? '',
+                        'Designation' => $r['designation'] ?? '',
+                        'Department' => $r['department'] ?? '',
+                        'Role' => $r['employee_role'] ?? '',
+                        'Process' => $r['process_name'] ?? '',
+                        'Process Code' => $r['process_code'] ?? '',
+                        'Status' => $r['status'] ?? '',
+                        'System Expertise' => $r['system_expertise'] ?? '',
+                        'Destinations' => $r['destinations'] ?? '',
+                        'Shift' => $r['shift_time'] ?? '',
+                        'Working Days' => $r['working_days'] ?? '',
+                        'Week Offs' => $r['week_offs'] ?? '',
+                        'Seat Number' => $r['seat_number'] ?? '',
+                        'Last Movement' => $r['last_movement_date'] ?? ''
+                    ];
+                    ?>
+                    <tr>
+                        <td><strong><?= e($r['name']) ?></strong><br><small
+                                class="text-muted"><?= e($r['emp_code']) ?></small></td>
+                        <td><?= e($r['doj'] ?? '') ?></td>
+                        <td><?= e($r['manager_name'] ?? '—') ?></td>
+                        <td><?= e($r['tl_name'] ?? '—') ?></td>
+                        <td><?= e($r['designation'] ?? '') ?></td>
+                        <td><?= e($r['department'] ?? '') ?></td>
+                        <td><?= e($r['process_name'] ?? '') ?><br><small><?= e($r['process_code'] ?? '') ?></small></td>
+                        <td><?= e($r['status'] ?? '') ?></td>
+                        <td><?= e($r['billing_type'] ?? '—') ?></td>
+                        <td><?= e(movement_eligibility($r['doj'] ?? null, $r['last_movement_date'] ?? null)) ?></td>
+                        <td class="text-nowrap">
+                            <button type="button" class="btn btn-sm btn-outline-primary js-view-employee"
+                                data-details="<?= e(json_encode($viewData, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)) ?>">View</button>
+                            <?php if ($canEdit): ?><a class="btn btn-sm btn-outline-secondary"
+                                    href="employee_form.php?id=<?= (int) $r['id'] ?>">Edit</a><?php endif; ?>
+                            <?php if (
+                                $canMove
+                                && !in_array((string) $r['status'], ['Left', 'Resigned', 'Absconding', 'Long Leave', 'Asked to Leave', 'Terminated'], true)
+                                && (
+                                    (string)($r['exit_case'] ?? 'Active') === 'Active'
+                                    || (
+                                        (string)($r['status'] ?? '') === 'Training'
+                                        && (string)($r['account_status'] ?? 'Working') === 'Working'
+                                    )
+                                )
+                            ):
+                                $sourceTlStmt = $pdo->prepare("SELECT id FROM tl_master WHERE manager_id=? AND tl_name=? AND is_active=1 LIMIT 1");
+                                $sourceTlStmt->execute([(int) $r['manager_id'], (string) $r['tl_name']]);
+                                $quickSourceTlId = (int) ($sourceTlStmt->fetchColumn() ?: 0);
+                                $quickSourceProcessId = 0;
+                                if ($quickSourceTlId && strcasecmp((string) ($r['process_name'] ?? ''), 'Training') !== 0) {
+                                    $sourceProcessStmt = $pdo->prepare("SELECT p.id FROM process_master p JOIN tl_process_mapping m ON m.process_id=p.id WHERE m.tl_id=? AND p.process_name=? AND p.is_active=1 LIMIT 1");
+                                    $sourceProcessStmt->execute([$quickSourceTlId, (string) $r['process_name']]);
+                                    $quickSourceProcessId = (int) ($sourceProcessStmt->fetchColumn() ?: 0);
+                                }
+                                $moveData = ['id' => (int) $r['id'], 'name' => (string) $r['name'], 'emp_code' => (string) $r['emp_code'], 'manager_id' => (int) $r['manager_id'], 'manager_name' => (string) ($r['manager_name'] ?? ''), 'tl_name' => (string) ($r['tl_name'] ?? ''), 'source_tl_id' => $quickSourceTlId, 'source_process_id' => $quickSourceProcessId, 'process_name' => (string) ($r['process_name'] ?? ''), 'employee_role' => (string) ($r['employee_role'] ?? ''), 'status' => (string) ($r['status'] ?? ''), 'training_source' => ((int) $r['manager_id'] === $userId && $role === 'training_manager')];
+                                ?><button type="button" class="btn btn-sm btn-primary js-quick-move"
+                                    data-employee="<?= e(json_encode($moveData, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)) ?>">Move</button><?php endif; ?>
+                        </td>
+                    </tr>
+                <?php endforeach; ?>
+            </tbody>
+        </table>
+    </div>
+    <small class="muted"><?= count($rows) ?> records</small>
+</div>
+
+<div class="modal fade" id="employeeDetailsModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">Employee Details</h5><button type="button" class="btn-close"
+                    data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <div class="row g-3" id="employeeDetailsBody"></div>
+            </div>
+            <div class="modal-footer"><button type="button" class="btn btn-secondary"
+                    data-bs-dismiss="modal">Close</button></div>
+        </div>
+    </div>
+</div>
+<div class="modal fade" id="quickMoveModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title">Move Employee</h5><button type="button" class="btn-close"
+                    data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <form id="quickMoveForm">
+                <div class="modal-body">
+                    <?= csrf_field() ?>
+                    <input type="hidden" name="employee_id" id="qmEmployeeId">
+                    <input type="hidden" name="request_manager_id" id="qmRequestManager"
+                        value="<?= in_array($role, ['manager', 'training_manager'], true) ? $userId : '' ?>">
+                    <input type="hidden" name="source_manager_id" id="qmSourceManager">
+                    <input type="hidden" name="source_tl_id" id="qmSourceTl">
+                    <input type="hidden" name="source_process_id" id="qmSourceProcess">
+                    <input type="hidden" name="resource_role" id="qmResourceRole">
+                    <div class="alert alert-light border"><strong id="qmEmployeeName"></strong>
+                        <div class="small text-muted" id="qmEmployeeCurrent"></div>
+                    </div>
+                    <div class="row g-3">
+                        <div class="col-md-6"><label class="form-label">Movement Reason</label><select
+                                class="form-select" name="movement_reason" id="qmReason" required>
+                                <option value="">Select Reason</option>
+                                <option>Replacement</option>
+                                <option>Bench</option>
+                                <option>Downsize</option>
+                                <option>Suspension</option>
+                            </select></div>
+                        <div class="col-md-6"><label class="form-label">Move Date</label><input class="form-control"
+                                type="date" name="movement_date" value="<?= e(date('Y-m-d')) ?>" required></div>
+                        <div class="col-md-6 qm-dest-operational" style="display:none"><label
+                                class="form-label">Destination TL</label><select class="form-select" name="target_tl_id"
+                                id="qmTargetTl">
+                                <option value="">Select TL</option>
+                            </select></div>
+                        <div class="col-md-6 qm-dest-operational" style="display:none"><label
+                                class="form-label">Destination Process</label><select class="form-select"
+                                name="target_process_id" id="qmTargetProcess">
+                                <option value="">Select Process</option>
+                            </select></div>
+                        <div class="col-md-6 qm-dest-training" style="display:none"><label class="form-label">Training
+                                Manager</label><select class="form-select" name="target_training_manager_id"
+                                id="qmTrainingManager">
+                                <option value="">Select Training Manager</option>
+                                <?php foreach ($quickTrainingManagers as $tm): ?>
+                                    <option value="<?= (int) $tm['id'] ?>"><?= e($tm['name']) ?></option><?php endforeach; ?>
+                            </select></div>
+                        <div class="col-md-6 qm-dest-training" style="display:none"><label class="form-label">Training
+                                TL</label><select class="form-select" name="target_training_tl_id" id="qmTrainingTl">
+                                <option value="">Select Training TL</option>
+                            </select></div>
+                        <div class="col-md-6 qm-dest-manager" style="display:none"><label class="form-label">Destination
+                                Manager</label><select class="form-select" name="target_manager_id"
+                                id="qmDestinationManager">
+                                <option value="">Select Manager</option><?php foreach ($quickManagers as $m): ?>
+                                    <option value="<?= (int) $m['id'] ?>"><?= e($m['name']) ?></option><?php endforeach; ?>
+                            </select></div>
+                        <div class="col-md-6 qm-dest-manager" style="display:none"><label class="form-label">Destination
+                                TL</label><select class="form-select" name="target_tl_id" id="qmDestinationTl">
+                                <option value="">Select TL</option>
+                            </select></div>
+                        <div class="col-md-6 qm-dest-manager" style="display:none"><label class="form-label">Destination
+                                Process</label><select class="form-select" name="target_process_id"
+                                id="qmDestinationProcess">
+                                <option value="">Select Process</option>
+                            </select></div>
+                        <div class="col-12 qm-replacement-extra" style="display:none">
+                            <hr>
+                            <h6>Replacement Allocation Details</h6>
+                            <div class="row g-3">
+                                <div class="col-md-4"><label class="form-label">Shift Time</label><select
+                                        class="form-select" name="shift_time">
+                                        <option value="">Select Shift</option>
+                                        <option>09:30 AM - 06:30 PM</option>
+                                        <option>10:00 AM - 07:00 PM</option>
+                                        <option>10:30 AM - 07:30 PM</option>
+                                        <option>11:00 AM - 08:00 PM</option>
+                                    </select></div>
+                                <div class="col-md-4"><label class="form-label">Working Days</label><select
+                                        class="form-select" name="working_days">
+                                        <option value="5">5 Days (Mon-Fri)</option>
+                                    </select></div>
+                                <div class="col-md-4"><label class="form-label">Floor</label><select class="form-select"
+                                        name="floor_id" id="qmFloor">
+                                        <option value="">Select Floor</option><?php foreach ($quickFloors as $f): ?>
+                                            <option value="<?= (int) $f['id'] ?>"><?= e($f['floor_code']) ?></option>
+                                        <?php endforeach; ?>
+                                    </select></div>
+                                <div class="col-md-4"><label class="form-label">Block</label><select class="form-select"
+                                        name="block_id" id="qmBlock">
+                                        <option value="">Select Block</option><?php foreach ($quickBlocks as $b): ?>
+                                            <option value="<?= (int) $b['id'] ?>" data-floor="<?= (int) $b['floor_id'] ?>">
+                                                <?= e($b['block_code']) ?></option><?php endforeach; ?>
+                                    </select></div>
+                            </div>
+                        </div>
+                    </div>
+                    <div id="quickMoveMessage" class="mt-3" aria-live="polite"></div>
+                </div>
+                <div class="modal-footer"><button type="button" class="btn btn-outline-secondary"
+                        data-bs-dismiss="modal">Cancel</button><button type="submit" class="btn btn-primary"
+                        id="quickMoveSubmit">Send Request</button></div>
+            </form>
+        </div>
+    </div>
+</div>
+<script>
+    const quickMoveData = { tls: <?= json_encode($quickTls, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>, processes: <?= json_encode($quickProcesses, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>, role: <?= json_encode($role, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>, userId: <?= $userId ?> };
+    document.querySelectorAll('.js-view-employee').forEach(button => {
+        button.addEventListener('click', () => {
+            let details = {};
+            try { details = JSON.parse(button.dataset.details || '{}'); } catch (e) { }
+            const body = document.getElementById('employeeDetailsBody');
+            body.replaceChildren();
+            Object.entries(details).forEach(([label, value]) => {
+                const col = document.createElement('div'); col.className = 'col-md-6';
+                const title = document.createElement('small'); title.className = 'text-muted d-block'; title.textContent = label;
+                const content = document.createElement('strong'); content.className = 'd-block'; content.textContent = value || '—';
+                col.append(title, content); body.appendChild(col);
+            });
+            const modalEl = document.getElementById('employeeDetailsModal');
+            if (window.bootstrap && bootstrap.Modal) bootstrap.Modal.getOrCreateInstance(modalEl).show();
+            else { alert('Popup could not open: Bootstrap JavaScript is not loaded. Please check includes/layout footer.'); }
+        });
+    });
+
+    document.querySelectorAll('.js-quick-move').forEach(button => {
+        button.addEventListener('click', () => {
+            const e = JSON.parse(button.dataset.employee || '{}'); const form = document.getElementById('quickMoveForm'); form.reset(); document.getElementById('quickMoveSubmit').textContent = 'Send Request'; document.getElementById('quickMoveSubmit').disabled = false;
+            document.getElementById('qmEmployeeId').value = e.id; document.getElementById('qmRequestManager').value = (quickMoveData.role === 'manager' || quickMoveData.role === 'training_manager') ? quickMoveData.userId : e.manager_id; document.getElementById('qmSourceManager').value = e.manager_id;
+            document.getElementById('qmSourceTl').value = e.source_tl_id; document.getElementById('qmSourceProcess').value = e.source_process_id;
+            document.getElementById('qmResourceRole').value = e.employee_role;
+            document.getElementById('qmEmployeeName').textContent = e.emp_code + ' - ' + e.name;
+            document.getElementById('qmEmployeeCurrent').textContent = [e.manager_name, e.tl_name, e.process_name, e.employee_role, e.status].filter(Boolean).join(' / ');
+            document.getElementById('quickMoveMessage').innerHTML = '';
+            const reason = document.getElementById('qmReason');
+            function toggle() {
+                const r = reason.value, down = ['Downsize', 'Suspension'].includes(r), replacement = r === 'Replacement';
+                document.querySelectorAll('.qm-dest-operational').forEach(x => x.style.display = (!down ? 'block' : 'none'));
+                document.querySelectorAll('.qm-dest-training').forEach(x => x.style.display = (down && quickMoveData.role !== 'training_manager' ? 'block' : 'none'));
+                document.querySelectorAll('.qm-dest-manager').forEach(x => x.style.display = (down && quickMoveData.role === 'training_manager' ? 'block' : 'none'));
+                document.querySelectorAll('.qm-replacement-extra').forEach(x => x.style.display = replacement ? 'block' : 'none');
+                document.getElementById('qmTargetTl').required = !down; document.getElementById('qmTargetProcess').required = !down;
+                document.getElementById('qmTrainingManager').required = down && quickMoveData.role !== 'training_manager';
+                document.getElementById('qmTrainingTl').required = down && quickMoveData.role !== 'training_manager';
+                document.getElementById('qmDestinationManager').required = down && quickMoveData.role === 'training_manager';
+                document.getElementById('qmDestinationTl').required = down && quickMoveData.role === 'training_manager';
+                document.getElementById('qmDestinationProcess').required = down && quickMoveData.role === 'training_manager';
+                // Disable hidden duplicate destination controls so PHP receives only the active branch values.
+                document.getElementById('qmTargetTl').disabled = down;
+                document.getElementById('qmTargetProcess').disabled = down;
+                document.getElementById('qmTrainingManager').disabled = !(down && quickMoveData.role !== 'training_manager');
+                document.getElementById('qmTrainingTl').disabled = !(down && quickMoveData.role !== 'training_manager');
+                document.getElementById('qmDestinationManager').disabled = !(down && quickMoveData.role === 'training_manager');
+                document.getElementById('qmDestinationTl').disabled = !(down && quickMoveData.role === 'training_manager');
+                document.getElementById('qmDestinationProcess').disabled = !(down && quickMoveData.role === 'training_manager');
+            }
+            // Replacement / Bench destination belongs to the logged-in/requesting Manager,
+            // not the employee's source Manager. Show only that requester's TLs.
+            const targetTl = document.getElementById('qmTargetTl');
+            const targetProcess = document.getElementById('qmTargetProcess');
+            const destinationTl = document.getElementById('qmDestinationTl');
+            const destinationProcess = document.getElementById('qmDestinationProcess');
+            const destinationManagerId = (quickMoveData.role === 'manager' || quickMoveData.role === 'training_manager')
+                ? quickMoveData.userId : Number(e.manager_id);
+            const requesterTls = quickMoveData.tls.filter(t => Number(t.manager_id) === Number(destinationManagerId));
+            qmSet(targetTl, requesterTls, 'TL');
+
+            // Keep the employee's current TL only if it also belongs to the requester.
+            const matchingCurrentTl = requesterTls.find(t => Number(t.id) === Number(e.source_tl_id));
+            if (matchingCurrentTl) {
+                targetTl.value = String(matchingCurrentTl.id);
+                qmFillProcesses(matchingCurrentTl.id, 'qmTargetProcess');
+                const matchingProcess = quickMoveData.processes.find(p =>
+                    Number(p.tl_id) === Number(matchingCurrentTl.id) &&
+                    Number(p.id) === Number(e.source_process_id)
+                );
+                if (matchingProcess) targetProcess.value = String(matchingProcess.id);
+            } else {
+                targetProcess.innerHTML = '<option value="">Select Process</option>';
+            }
+
+            // Training Manager's own Downsize / Suspension destination is operational;
+            // keep the destination manager/TL/process selectable, without source values.
+            destinationTl.innerHTML = '<option value="">Select TL</option>';
+            destinationProcess.innerHTML = '<option value="">Select Process</option>';
+
+            reason.onchange = toggle; toggle();
+            if (window.bootstrap && bootstrap.Modal) bootstrap.Modal.getOrCreateInstance(document.getElementById('quickMoveModal')).show();
+            else { alert('Move popup could not open: Bootstrap JavaScript is not loaded.'); }
+        });
+    });
+    const qmSet = (el, items, label) => { el.innerHTML = '<option value="">Select ' + label + '</option>'; items.forEach(x => el.add(new Option(x[label === 'Process' ? 'process_name' : 'tl_name'], x.id))); };
+    function qmFillProcesses(tlId, selectId) { qmSet(document.getElementById(selectId), quickMoveData.processes.filter(p => Number(p.tl_id) === Number(tlId)), 'Process'); }
+    document.getElementById('qmTargetTl').addEventListener('change', e => qmFillProcesses(e.target.value, 'qmTargetProcess'));
+    document.getElementById('qmDestinationManager').addEventListener('change', e => qmSet(document.getElementById('qmDestinationTl'), quickMoveData.tls.filter(t => Number(t.manager_id) === Number(e.target.value)), 'TL'));
+    document.getElementById('qmDestinationTl').addEventListener('change', e => qmFillProcesses(e.target.value, 'qmDestinationProcess'));
+    document.getElementById('qmTrainingManager').addEventListener('change', e => qmSet(document.getElementById('qmTrainingTl'), quickMoveData.tls.filter(t => Number(t.manager_id) === Number(e.target.value)), 'Training TL'));
+    document.getElementById('qmFloor').addEventListener('change', e => { const block = document.getElementById('qmBlock');[...block.options].forEach(o => { if (o.value) o.hidden = o.dataset.floor !== e.target.value; }); block.value = ''; });
+    document.getElementById('quickMoveForm').addEventListener('submit', async e => {
+        e.preventDefault(); const form = e.currentTarget, btn = document.getElementById('quickMoveSubmit'), msg = document.getElementById('quickMoveMessage');
+        btn.disabled = true; msg.innerHTML = '<div class="alert alert-info">Submitting request...</div>';
+        try {
+            const response = await fetch('movement.php?quick=1', { method: 'POST', body: new FormData(form), credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' } }); const data = await response.json();
+            if (!data.ok) throw new Error(data.message || 'Request could not be submitted.');
+            msg.innerHTML = '<div class="alert alert-success">' + data.message + '</div>'; btn.textContent = 'Submitted';
+            setTimeout(() => { if (window.bootstrap) bootstrap.Modal.getOrCreateInstance(document.getElementById('quickMoveModal')).hide(); }, 1400);
+        } catch (err) { msg.innerHTML = '<div class="alert alert-danger"></div>'; msg.firstChild.textContent = err.message; }
+        finally { btn.disabled = false; }
+    });
+
+</script>
+<?php layout_footer(); ?>

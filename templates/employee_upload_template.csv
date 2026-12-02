@@ -1,0 +1,2 @@
+emp_code,name,doj,manager_name,manager_email,tl_name,designation,department,employee_role,process_name,process_code,system_expertise,destinations,floor_code,block_code,seat_number,shift_time,working_days,week_offs,status,billing_type
+EMP001,Example Employee,2026-11-01,Manager Name,manager@unire.co.in,Example TL,Process Associate,Travel Contracting,Checker,Example Process,PROC001,"Tourplan, TBO","UAE, India",NB1F,A,,09:30 AM - 06:30 PM,"Monday, Tuesday, Wednesday, Thursday, Friday","Saturday, Sunday",Working,Billable
