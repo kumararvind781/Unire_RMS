@@ -2,7 +2,29 @@
 require __DIR__ . '/includes/bootstrap.php';
 require_login();
 
+
 $user = current_user();
+
+// Ensure the approved role breakdown columns exist before dashboard summaries use them.
+$dashboardTargetColumns = [
+    'approved_maker' => 'INT UNSIGNED NOT NULL DEFAULT 0',
+    'approved_checker' => 'INT UNSIGNED NOT NULL DEFAULT 0',
+    'approved_tl' => 'INT UNSIGNED NOT NULL DEFAULT 0',
+    'approved_mr' => 'INT UNSIGNED NOT NULL DEFAULT 0',
+];
+foreach ($dashboardTargetColumns as $column => $definition) {
+    $columnCheck = $pdo->prepare("
+        SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE()
+          AND TABLE_NAME = 'manager_process_resource_targets'
+          AND COLUMN_NAME = ?
+    ");
+    $columnCheck->execute([$column]);
+    if (!(int)$columnCheck->fetchColumn()) {
+        $pdo->exec("ALTER TABLE manager_process_resource_targets ADD COLUMN `{$column}` {$definition}");
+    }
+}
+
 
 /*
  * Dashboard rules:
@@ -123,6 +145,10 @@ $processSql = "
         u.name AS manager_name,
         COALESCE(NULLIF(GROUP_CONCAT(DISTINCT tl.tl_name ORDER BY tl.tl_name SEPARATOR ', '),''),'Direct Manager') AS tl_name,
         COALESCE(target.billable_target,0) AS expected_billable,
+        COALESCE(target.approved_maker,0) AS expected_maker,
+        COALESCE(target.approved_checker,0) AS expected_checker,
+        COALESCE(target.approved_tl,0) AS expected_tl,
+        COALESCE(target.approved_mr,0) AS expected_mr,
         CASE WHEN target.manager_id IS NULL THEN 0 ELSE 1 END AS target_configured,
         COUNT(DISTINCT CASE WHEN e.status='Working'
             AND COALESCE(e.billing_type,'Billable')='Billable'
@@ -132,8 +158,11 @@ $processSql = "
                  OR COALESCE(e.billing_type,'')='Non-Billable'
                  OR e.status IN ('Bench','Training'))
             THEN e.id END) AS actual_non_billable,
+        COUNT(DISTINCT CASE WHEN e.id IS NOT NULL AND LOWER(TRIM(COALESCE(e.employee_role,'')))='maker' THEN e.id END) AS actual_maker,
+        COUNT(DISTINCT CASE WHEN e.id IS NOT NULL AND LOWER(TRIM(COALESCE(e.employee_role,'')))='checker' THEN e.id END) AS actual_checker,
+        COUNT(DISTINCT CASE WHEN e.id IS NOT NULL AND LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('tl','team leader') THEN e.id END) AS actual_tl,
         COUNT(DISTINCT CASE WHEN e.id IS NOT NULL
-            AND COALESCE(e.billing_type,'')='Management Resource'
+            AND (COALESCE(e.billing_type,'')='Management Resource' OR LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('mr','management resource'))
             AND (u.role='training_manager' OR e.status<>'Training') THEN e.id END) AS actual_management_resource
     FROM users u
     INNER JOIN (
@@ -177,7 +206,8 @@ if (in_array(($user['role'] ?? ''), ['manager','training_manager'], true)) {
     $processParams[] = (int)$user['id'];
 }
 $processSql .= "
-    GROUP BY p.id,p.process_name,p.process_code,u.id,u.name,target.manager_id,target.billable_target
+    GROUP BY p.id,p.process_name,p.process_code,u.id,u.name,target.manager_id,target.billable_target,
+        target.approved_maker,target.approved_checker,target.approved_tl,target.approved_mr
     ORDER BY p.process_name,u.name
 ";
 $processStmt = $pdo->prepare($processSql);
@@ -189,9 +219,18 @@ $processRows = $processStmt->fetchAll(PDO::FETCH_ASSOC);
 $mpSql = "
     SELECT u.id AS manager_id,u.name AS manager_name,p.id AS process_id,p.process_name,
            COALESCE(target.billable_target,0) AS expected_billable,
+           COALESCE(target.approved_maker,0) AS expected_maker,
+           COALESCE(target.approved_checker,0) AS expected_checker,
+           COALESCE(target.approved_tl,0) AS expected_tl,
+           COALESCE(target.approved_mr,0) AS expected_mr,
            CASE WHEN target.manager_id IS NULL THEN 0 ELSE 1 END AS target_configured,
            COUNT(DISTINCT CASE WHEN e.status='Working'
-               AND COALESCE(e.billing_type,'Billable')='Billable' THEN e.id END) AS actual_billable
+               AND COALESCE(e.billing_type,'Billable')='Billable' THEN e.id END) AS actual_billable,
+           COUNT(DISTINCT CASE WHEN LOWER(TRIM(COALESCE(e.employee_role,'')))='maker' THEN e.id END) AS actual_maker,
+           COUNT(DISTINCT CASE WHEN LOWER(TRIM(COALESCE(e.employee_role,'')))='checker' THEN e.id END) AS actual_checker,
+           COUNT(DISTINCT CASE WHEN LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('tl','team leader') THEN e.id END) AS actual_tl,
+           COUNT(DISTINCT CASE WHEN COALESCE(e.billing_type,'')='Management Resource'
+               OR LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('mr','management resource') THEN e.id END) AS actual_mr
     FROM users u
     INNER JOIN (
         SELECT DISTINCT tm.manager_id, mapping.process_id
@@ -227,7 +266,8 @@ if (($user['role'] ?? '') === 'manager') {
     $mpSql .= " AND u.id=?";
     $mpParams[]=(int)$user['id'];
 }
-$mpSql .= " GROUP BY u.id,u.name,p.id,p.process_name,target.manager_id,target.billable_target ORDER BY u.name,p.process_name";
+$mpSql .= " GROUP BY u.id,u.name,p.id,p.process_name,target.manager_id,target.billable_target,
+    target.approved_maker,target.approved_checker,target.approved_tl,target.approved_mr ORDER BY u.name,p.process_name";
 $mpStmt=$pdo->prepare($mpSql);
 $mpStmt->execute($mpParams);
 $managerProcessRows=$mpStmt->fetchAll(PDO::FETCH_ASSOC);
@@ -238,9 +278,11 @@ foreach ($managerProcessRows as $p) {
         $processMismatches[]=[
             'label'=>$p['manager_name'].' — '.$p['process_name'],
             'expected'=>(int)$p['expected_billable'],
-            'actual'=>(int)$p['actual_billable'],
-            'delta'=>(int)$p['actual_billable']-(int)$p['expected_billable'],
-            'type'=>'Manager / Process Billable'
+            'actual'=>(int)$p['actual_billable']+(int)$p['actual_mr'],
+            'delta'=>(int)$p['actual_billable']+(int)$p['actual_mr']-(int)$p['expected_billable'],
+            'expected_breakdown'=>sprintf('%dM + %dC + %dTL + %dMR',(int)$p['expected_maker'],(int)$p['expected_checker'],(int)$p['expected_tl'],(int)$p['expected_mr']),
+            'actual_breakdown'=>sprintf('%dM + %dC + %dTL + %dMR',(int)$p['actual_maker'],(int)$p['actual_checker'],(int)$p['actual_tl'],(int)$p['actual_mr']),
+            'type'=>'Process'
         ];
     }
 }
@@ -259,13 +301,15 @@ foreach ($managers as $m) {
         ];
     }
 }
-$allMismatches=array_merge($processMismatches,$managerMismatches);
+$allMismatches=array_merge($managerMismatches,$processMismatches);
 $maxManager = 1;
 foreach ($managers as $m) $maxManager = max($maxManager, (int)$m['billable'] + (int)$m['non_billable']);
 $maxProcess = 1;
-foreach ($processRows as $p) $maxProcess = max($maxProcess, (int)$p['actual_billable'] + (int)$p['actual_non_billable']);
+foreach ($processRows as $p) $maxProcess = max($maxProcess, (int)$p['actual_billable'] + (int)($p['actual_management_resource'] ?? 0) + (int)$p['actual_non_billable']);
 
 layout_header('Dashboard');
+
+require __DIR__ . '/includes/hr_process_change_notification.php';
 ?>
 <div class="row g-3 mb-4">
     <?php
@@ -305,11 +349,11 @@ layout_header('Dashboard');
                         <thead><tr><th>Type</th><th>Process / Manager</th><th>Approved</th><th>Actual</th><th>Difference</th></tr></thead>
                         <tbody>
                         <?php foreach ($allMismatches as $x): ?>
-                            <tr>
+                            <tr class="<?= $x['type']==='Manager Bench' ? 'mismatch-bench-row' : 'mismatch-process-row' ?>">
                                 <td><?= e($x['type']) ?></td>
                                 <td><strong><?= e($x['label']) ?></strong></td>
-                                <td><?= (int)$x['expected'] ?></td>
-                                <td><?= (int)$x['actual'] ?></td>
+                                <td class="mismatch-count-cell"><strong><?= (int)$x['expected'] ?></strong><?php if (!empty($x['expected_breakdown'])): ?><small class="mismatch-detail">(<?= e($x['expected_breakdown']) ?>)</small><?php endif; ?></td>
+                                <td class="mismatch-count-cell"><strong><?= (int)$x['actual'] ?></strong><?php if (!empty($x['actual_breakdown'])): ?><small class="mismatch-detail">(<?= e($x['actual_breakdown']) ?>)</small><?php endif; ?></td>
                                 <td class="<?= $x['delta'] > 0 ? 'text-danger' : 'text-warning' ?>">
                                     <?= $x['delta'] > 0 ? '+' : '' ?><?= (int)$x['delta'] ?>
                                     <?= $x['delta'] > 0 ? '(Excess)' : ($x['delta'] < 0 ? '(Short)' : '') ?>
@@ -351,6 +395,10 @@ layout_header('Dashboard');
 </div>
 
 <style>
+.mismatch-bench-row>td{background-color:#fff7df!important}
+.mismatch-process-row>td{background-color:#f2f6ff!important}
+.mismatch-bench-row td,.mismatch-process-row td{font-weight:700}
+.mismatch-count-cell{white-space:nowrap}.mismatch-detail{display:inline;font-size:11px;font-weight:600;color:#687080;margin-left:5px;white-space:nowrap}
 .manager-pie-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:18px}
 .manager-pie-card{border:1px solid #ece7ef;border-radius:14px;background:#fff;padding:18px 14px}
 .manager-pie{width:154px;height:154px;margin:14px auto;border-radius:50%;position:relative;background:conic-gradient(#19a974 0deg var(--billable-angle),#f4b400 var(--billable-angle) 360deg);box-shadow:0 3px 12px rgba(20,20,40,.08)}
@@ -397,22 +445,30 @@ layout_header('Dashboard');
         <div class="mt-3">
     <div class="table-responsive">
         <table class="table table-sm table-hover align-middle table-sortable">
-            <thead><tr><th>Manager</th><th>Process</th><th>TL Name</th><th>Approved Billable</th><th>Actual Billable</th><th>Actual Non-Billable</th><th>Management Resource</th><th>Match</th></tr></thead>
+            <thead><tr><th>Manager</th><th>Process</th><th>TL Name</th><th>Approved Total</th><th>Actual Total</th><th>Actual Non-Billable</th><th>Match</th></tr></thead>
             <tbody>
             <?php foreach ($processRows as $p): ?>
                 <?php
-                    $pb=(int)$p['actual_billable']; $pnb=(int)$p['actual_non_billable'];
-                    $pbw=round(($pb/$maxProcess)*100,2); $pnbw=round(($pnb/$maxProcess)*100,2);
-                    $match=((int)$p['target_configured'] > 0 && $pb===(int)$p['expected_billable']);
+                    $pb=(int)$p['actual_billable'];
+                    $pmr=(int)($p['actual_management_resource'] ?? 0);
+                    $actualTotal=$pb+$pmr;
+                    $pnb=(int)$p['actual_non_billable'];
+                    $pbw=round(($actualTotal/$maxProcess)*100,2); $pnbw=round(($pnb/$maxProcess)*100,2);
+                    $approvedBreakdown=sprintf('%dM + %dC + %dTL + %dMR',(int)$p['expected_maker'],(int)$p['expected_checker'],(int)$p['expected_tl'],(int)$p['expected_mr']);
+                    $actualBreakdown=sprintf('%dM + %dC + %dTL + %dMR',(int)$p['actual_maker'],(int)$p['actual_checker'],(int)$p['actual_tl'],$pmr);
+                    $match=((int)$p['target_configured'] > 0 && $actualTotal===(int)$p['expected_billable']);
                 ?>
                 <tr>
                     <td><?= e($p['manager_name'] ?? '—') ?></td>
                     <td><strong><?= e($p['process_name']) ?></strong><br><small class="text-muted"><?= e($p['process_code']) ?></small></td>
                     <td><?= e($p['tl_name']) ?></td>
-                    <td><?= (int)$p['target_configured'] > 0 ? (int)$p['expected_billable'] : '<span class="text-muted">Not Set</span>' ?></td>
-                    <td><?= $pb ?></td>
+                    <td>
+                        <?php if ((int)$p['target_configured'] > 0): ?>
+                            <strong><?= (int)$p['expected_billable'] ?></strong><br><small class="text-muted">(<?= e($approvedBreakdown) ?>)</small>
+                        <?php else: ?><span class="text-muted">Not Set</span><?php endif; ?>
+                    </td>
+                    <td><strong><?= $actualTotal ?></strong><br><small class="text-muted">(<?= e($actualBreakdown) ?>)</small></td>
                     <td><?= $pnb ?></td>
-                    <td><?= (int)($p['actual_management_resource'] ?? 0) ?></td>
                     <td>
                         <?php if ((int)$p['target_configured'] === 0): ?>
                             <span class="badge bg-secondary">Not Set</span>
@@ -423,14 +479,14 @@ layout_header('Dashboard');
                         <?php endif; ?>
                     </td>
                 </tr>
-                <tr><td colspan="8">
+                <tr><td colspan="7">
                     <div class="progress" style="height:14px">
                         <div class="progress-bar bg-success" style="width:<?= $pbw ?>%"></div>
                         <div class="progress-bar bg-warning" style="width:<?= $pnbw ?>%"></div>
                     </div>
                 </td></tr>
             <?php endforeach; ?>
-            <?php if (!$processRows): ?><tr><td colspan="8" class="text-muted text-center">No process / TL records found for this dashboard.</td></tr><?php endif; ?>
+            <?php if (!$processRows): ?><tr><td colspan="7" class="text-muted text-center">No process / TL records found for this dashboard.</td></tr><?php endif; ?>
             </tbody>
         </table>
     </div>

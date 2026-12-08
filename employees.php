@@ -4,9 +4,32 @@ require_login();
 
 $user = current_user();
 $role = (string) ($user['role'] ?? '');
+
 $userId = (int) ($user['id'] ?? 0);
 
+/**
+ * Employee page eligibility delegates to the shared rule in functions.php.
+ * Training Checkers are treated as High; Maker employees use DOJ/latest movement date.
+ */
+function employee_page_movement_eligibility(
+    ?string $doj,
+    ?string $lastMovement,
+    string $employeeRole = '',
+    string $status = ''
+): string {
+    return movement_eligibility($doj, $lastMovement, $employeeRole, $status);
+}
+
 $sql = "SELECT e.*,u.name AS manager_name FROM employees e LEFT JOIN users u ON u.id=e.manager_id WHERE 1=1";
+// Movement eligibility list: include Makers and the special Checker-in-Training group only.
+$sql .= " AND (
+    LOWER(TRIM(COALESCE(e.employee_role, ''))) = 'maker'
+    OR (
+        LOWER(TRIM(COALESCE(e.employee_role, ''))) = 'checker'
+        AND LOWER(TRIM(COALESCE(e.status, ''))) = 'training'
+    )
+)";
+
 $args = [];
 // A Manager's active directory contains only Working and Bench employees.
 // Resigned employees are handed over to HR immediately and remain in HR history,
@@ -39,6 +62,17 @@ $s = $pdo->prepare($sql);
 $s->execute($args);
 $rows = $s->fetchAll(PDO::FETCH_ASSOC);
 
+$eligibilityCounts = ['High' => 0, 'Medium' => 0, 'Low' => 0];
+foreach ($rows as $eligibilityRow) {
+    $eligibility = employee_page_movement_eligibility(
+        $eligibilityRow['doj'] ?? null,
+        $eligibilityRow['last_movement_date'] ?? null,
+        (string)($eligibilityRow['employee_role'] ?? ''),
+        (string)($eligibilityRow['status'] ?? '')
+    );
+    $eligibilityCounts[$eligibility]++;
+}
+
 // Data used by the quick Move popup. Source employee/Manager/TL/Process are prefilled;
 // the user only chooses the movement reason and destination team details.
 $quickTls = $pdo->query("SELECT id,tl_name,manager_id FROM tl_master WHERE is_active=1 ORDER BY tl_name")->fetchAll(PDO::FETCH_ASSOC);
@@ -62,6 +96,88 @@ $canEditAny = in_array($role, ['admin', 'super_admin', 'hr'], true);
 
 layout_header('All Employees');
 ?>
+<style>
+    .eligibility-summary {
+        border: 1px solid #e8e5eb;
+        border-radius: 14px;
+        background: #fff;
+        padding: 18px;
+        margin-bottom: 18px;
+    }
+    .eligibility-count-card {
+        border: 1px solid #ece9ef;
+        border-radius: 10px;
+        padding: 13px 15px;
+        height: 100%;
+        background: #fff;
+    }
+    .eligibility-count-card .count {
+        font-size: 28px;
+        line-height: 1.2;
+        font-weight: 800;
+    }
+    .eligibility-count-card .category {
+        font-size: 13px;
+        font-weight: 800;
+        letter-spacing: .04em;
+    }
+    .eligibility-conditions {
+        background: #faf9fb;
+        border-radius: 9px;
+        padding: 12px 15px;
+        font-size: 13px;
+    }
+    .eligibility-conditions li { margin-bottom: 5px; }
+    .eligibility-conditions li:last-child { margin-bottom: 0; }
+</style>
+
+<div class="eligibility-summary">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+        <div>
+            <h5 class="mb-1">Employee Movement Eligibility</h5>
+            <small class="text-muted">Counts update according to the employees currently displayed and selected filters.</small>
+        </div>
+        <span class="badge bg-light text-dark border"><?= count($rows) ?> Employees</span>
+    </div>
+
+    <div class="row g-2 mb-3">
+        <div class="col-md-4">
+            <div class="eligibility-count-card">
+                <div class="category text-success">HIGH</div>
+                <div class="count text-success"><?= (int)$eligibilityCounts['High'] ?></div>
+                <small class="text-muted">More than 18 months, or Checker in Training</small>
+            </div>
+        </div>
+        <div class="col-md-4">
+            <div class="eligibility-count-card">
+                <div class="category text-warning">MEDIUM</div>
+                <div class="count text-warning"><?= (int)$eligibilityCounts['Medium'] ?></div>
+                <small class="text-muted">12 to 18 months</small>
+            </div>
+        </div>
+        <div class="col-md-4">
+            <div class="eligibility-count-card">
+                <div class="category text-danger">LOW</div>
+                <div class="count text-danger"><?= (int)$eligibilityCounts['Low'] ?></div>
+                <small class="text-muted">Less than 12 months</small>
+            </div>
+        </div>
+    </div>
+
+    <div class="eligibility-conditions">
+        <strong class="d-block mb-2">How is eligibility calculated?</strong>
+        <ul class="mb-0 ps-3">
+            <li><strong>Low:</strong> Less than 12 months have passed since the latest of DOJ / movement date.</li>
+            <li><strong>Medium:</strong> 12 to 18 months have passed since the latest of DOJ / movement date.</li>
+            <li><strong>High:</strong> More than 18 months have passed since the latest of DOJ / movement date.</li>
+            <li><strong>Checker in Training:</strong> Always shown as High.</li>
+            <li><strong>No movement history:</strong> DOJ is used as the starting date.</li>
+            <li><strong>New joiners:</strong> They remain Low until completing 6 months from DOJ.</li>
+            <li><strong>Movement visibility:</strong> Makers with no movement in the last 6 months remain included; their eligibility is calculated from the latest DOJ / movement date.</li>
+        </ul>
+    </div>
+</div>
+
 <div class="content-card">
     <form class="row g-2 mb-3" method="get">
         <div class="col-lg-3"><input class="form-control" name="q" placeholder="Search name / EMP code / process / manager / TL" value="<?= e($_GET['q'] ?? '') ?>"></div>
@@ -129,23 +245,18 @@ layout_header('All Employees');
                         <td><?= e($r['process_name'] ?? '') ?><br><small><?= e($r['process_code'] ?? '') ?></small></td>
                         <td><?= e($r['status'] ?? '') ?></td>
                         <td><?= e($r['billing_type'] ?? '—') ?></td>
-                        <td><?= e(movement_eligibility($r['doj'] ?? null, $r['last_movement_date'] ?? null)) ?></td>
+                        <td><?= e(employee_page_movement_eligibility(
+                            $r['doj'] ?? null,
+                            $r['last_movement_date'] ?? null,
+                            (string)($r['employee_role'] ?? ''),
+                            (string)($r['status'] ?? '')
+                        )) ?></td>
                         <td class="text-nowrap">
                             <button type="button" class="btn btn-sm btn-outline-primary js-view-employee"
                                 data-details="<?= e(json_encode($viewData, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)) ?>">View</button>
                             <?php if ($canEdit): ?><a class="btn btn-sm btn-outline-secondary"
                                     href="employee_form.php?id=<?= (int) $r['id'] ?>">Edit</a><?php endif; ?>
-                            <?php if (
-                                $canMove
-                                && !in_array((string) $r['status'], ['Left', 'Resigned', 'Absconding', 'Long Leave', 'Asked to Leave', 'Terminated'], true)
-                                && (
-                                    (string)($r['exit_case'] ?? 'Active') === 'Active'
-                                    || (
-                                        (string)($r['status'] ?? '') === 'Training'
-                                        && (string)($r['account_status'] ?? 'Working') === 'Working'
-                                    )
-                                )
-                            ):
+                            <?php if ($canMove && !in_array((string) $r['status'], ['Left', 'Resigned', 'Absconding', 'Long Leave', 'Asked to Leave', 'Terminated'], true) && (string)($r['exit_case'] ?? 'Active') === 'Active'):
                                 $sourceTlStmt = $pdo->prepare("SELECT id FROM tl_master WHERE manager_id=? AND tl_name=? AND is_active=1 LIMIT 1");
                                 $sourceTlStmt->execute([(int) $r['manager_id'], (string) $r['tl_name']]);
                                 $quickSourceTlId = (int) ($sourceTlStmt->fetchColumn() ?: 0);

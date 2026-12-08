@@ -8,14 +8,6 @@ $user = current_user();
 $role = $user['role'] ?? '';
 $userId = (int)($user['id'] ?? 0);
 
-$approvalPermissionStmt = $pdo->prepare("SELECT can_final_approve FROM users WHERE id=?");
-$approvalPermissionStmt->execute([$userId]);
-$canFinalApprove = (int)$approvalPermissionStmt->fetchColumn() === 1;
-if (!in_array($role, ['manager', 'training_manager', 'hr', 'admin', 'super_admin', 'approver'], true) && !$canFinalApprove) {
-    http_response_code(403);
-    exit('You are not authorized to view requests.');
-}
-
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf();
 
@@ -30,17 +22,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     if ($kind === 'movement') {
-        if (!in_array($role, ['manager', 'training_manager'], true)) {
-            http_response_code(403);
-            exit('Only the assigned source Manager or Training Manager can make the first-stage decision.');
-        }
-
         $pdo->beginTransaction();
         try {
             $q = $pdo->prepare("
                 SELECT *
                 FROM movement_requests
-                WHERE id = ? AND approval_stage IN ('pending_manager','pending_training')
+                WHERE id = ? AND approval_stage IN ('pending_manager', 'pending_training')
                 FOR UPDATE
             ");
             $q->execute([$id]);
@@ -49,67 +36,106 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!$movement) {
                 throw new RuntimeException('Movement request is no longer pending.');
             }
-            $sourceManagerRole = '';
-            if (!empty($movement['source_manager_id'])) {
-                $roleStmt = $pdo->prepare("SELECT role FROM users WHERE id=?");
-                $roleStmt->execute([(int)$movement['source_manager_id']]);
-                $sourceManagerRole = (string)($roleStmt->fetchColumn() ?: '');
-            }
-            // Training Manager initiated transfers are reviewed by the destination Manager.
-            $assignedManagerId = $sourceManagerRole === 'training_manager'
-                ? (int)($movement['target_manager_id'] ?? 0)
-                : (int)($movement['source_manager_id'] ?? 0);
-            $isAssignedManager = $movement['approval_stage'] === 'pending_manager'
-                && $role === 'manager'
-                && $assignedManagerId === $userId;
-            $isAssignedTrainingManager = $movement['approval_stage'] === 'pending_training'
-                && $role === 'training_manager'
-                && (int)($movement['target_training_manager_id'] ?? 0) === $userId;
-            if (!$isAssignedManager && !$isAssignedTrainingManager) {
-                throw new RuntimeException('This request is not assigned to your account.');
-            }
 
-            // Approval advances to Final Approval. Rejection closes the request.
-            $nextStage = $action === 'approve' ? 'pending_final' : 'rejected';
-            if ($movement['approval_stage'] === 'pending_training') {
+            $stage = (string)$movement['approval_stage'];
+
+            if ($stage === 'pending_training') {
+                // Operations -> Training: the selected Training Manager decides.
+                if ($role !== 'training_manager') {
+                    throw new RuntimeException('Only the assigned Training Manager can decide this request.');
+                }
+
+                $expectedApproverId = (int)($movement['target_training_manager_id'] ?? 0);
+                if ($expectedApproverId < 1) {
+                    $expectedApproverId = (int)($movement['target_manager_id'] ?? 0);
+                }
+                if ($expectedApproverId !== $userId) {
+                    throw new RuntimeException('This request is not assigned to you as Training Manager.');
+                }
+
                 $up = $pdo->prepare("
                     UPDATE movement_requests
                     SET training_decision = ?,
                         training_decision_by = ?,
                         training_reason = ?,
                         training_decision_at = NOW(),
-                        manager_decision = ?,
-                        manager_decision_by = ?,
-                        manager_reason = ?,
-                        manager_decision_at = NOW(),
-                        approval_stage = ?
+                        approval_stage = 'pending_final'
                     WHERE id = ? AND approval_stage = 'pending_training'
                 ");
-                $up->execute([$action, $userId, $reason, $action, $userId, $reason, $nextStage, $id]);
+                $up->execute([$action, $userId, $reason, $id]);
+                $decisionRoleLabel = 'Training Manager';
             } else {
+                // pending_manager:
+                // Training -> Operations: destination Manager decides.
+                // Operations -> another Manager's team: source Manager decides.
+                if ($role !== 'manager') {
+                    throw new RuntimeException('Only the assigned Manager can decide this request.');
+                }
+
+                $sourceManagerId = (int)($movement['source_manager_id'] ?? 0);
+                if ($sourceManagerId < 1) {
+                    $sourceManagerId = (int)($movement['current_manager_id'] ?? 0);
+                }
+
+                $sourceRoleStmt = $pdo->prepare("SELECT role FROM users WHERE id = ? AND is_active = 1");
+                $sourceRoleStmt->execute([$sourceManagerId]);
+                $sourceManagerRole = (string)($sourceRoleStmt->fetchColumn() ?: '');
+
+                $expectedApproverId = ($sourceManagerRole === 'training_manager')
+                    ? (int)($movement['target_manager_id'] ?? 0)
+                    : $sourceManagerId;
+
+                if ($expectedApproverId !== $userId) {
+                    throw new RuntimeException('This request is not assigned to you as Manager.');
+                }
+
                 $up = $pdo->prepare("
                     UPDATE movement_requests
                     SET manager_decision = ?,
                         manager_decision_by = ?,
                         manager_reason = ?,
                         manager_decision_at = NOW(),
-                        approval_stage = ?
+                        approval_stage = 'pending_final'
                     WHERE id = ? AND approval_stage = 'pending_manager'
                 ");
-                $up->execute([$action, $userId, $reason, $nextStage, $id]);
+                $up->execute([$action, $userId, $reason, $id]);
+                $decisionRoleLabel = 'Manager';
+            }
+
+            if ($up->rowCount() !== 1) {
+                throw new RuntimeException('The movement request was already updated. Refresh and try again.');
             }
 
             $pdo->commit();
 
+            $detailStmt = $pdo->prepare("
+                SELECT m.*, e.name AS employee_name, e.emp_code,
+                       cm.name AS current_manager, tm.name AS target_manager,
+                       e.process_name AS old_process_name
+                FROM movement_requests m
+                LEFT JOIN employees e ON e.id = m.employee_id
+                LEFT JOIN users cm ON cm.id = m.current_manager_id
+                LEFT JOIN users tm ON tm.id = m.target_manager_id
+                WHERE m.id = ?
+            ");
+            $detailStmt->execute([$id]);
+            $mailMovement = $detailStmt->fetch(PDO::FETCH_ASSOC) ?: $movement;
+            $mailBody = app_movement_email_summary($mailMovement)
+                . "{$decisionRoleLabel} Decision: " . strtoupper($action) . "\n"
+                . "Decision By: {$user['name']}\nRemarks: {$reason}\n"
+                . "Status: Sent to Final Approver for final decision.\n";
+            $senderEmail = app_user_email($pdo, (int)$movement['requested_by']);
+            $finalApproverEmails = app_movement_final_approver_emails($pdo, (int)$movement['target_manager_id']);
+
+            // Reuse the existing configured movement-decision email event.
             app_mail(
                 $pdo,
                 $config,
                 'movement_manager_decision',
-                $action === 'approve'
-                    ? "Movement request {$movement['request_code']} sent for final approval"
-                    : "Movement request {$movement['request_code']} rejected at first stage",
-                "First-stage decision: {$action}\nReviewer: {$user['name']}\nRemarks: {$reason}\n" .
-                ($action === 'approve' ? "The request is now awaiting final approval." : "The request is closed and will not reach final approval.")
+                "Movement request {$movement['request_code']} - " . strtoupper($action) . " by {$decisionRoleLabel}",
+                $mailBody . "\nPlease sign in to UNIRE RMS to review the request.",
+                $senderEmail ? [$senderEmail] : [],
+                $finalApproverEmails
             );
         } catch (Throwable $e) {
             if ($pdo->inTransaction()) {
@@ -142,7 +168,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // from being marked approved.
         if ($action !== 'reject') {
             http_response_code(400);
-            exit('Please use Allocate Resources to assign Training, Bench or New Joining employees.');
+            exit('Please use Allocate Resources to assign Pool, Bench or New Joining employees.');
         }
 
         $st = 'rejected';
@@ -166,7 +192,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     } elseif (
         $r['status'] === 'pending_final' &&
-        (in_array($role, ['approver', 'admin', 'super_admin'], true) || $canFinalApprove)
+        in_array($role, ['approver', 'admin', 'super_admin'], true)
     ) {
         $st = $action === 'approve' ? 'approved' : 'rejected';
         $pdo->prepare("
@@ -259,19 +285,14 @@ $resourceSql = "
     LEFT JOIN users du ON du.id = r.decision_by
     WHERE 1 = 1
 ";
-if ($role === 'manager' && !$canFinalApprove) {
+if ($role === 'manager') {
     $resourceSql .= " AND (r.requested_by = {$userId} OR r.current_manager_id = {$userId})";
-} elseif ($role === 'training_manager') {
-    // Training Managers see only the resource requests they submitted.
-    // New-hire resource requests are routed to HR, not to Training Managers for approval.
-    $resourceSql .= " AND r.requested_by = {$userId}";
 }
 $resourceSql .= " ORDER BY r.created_at DESC";
 $resourceRows = $pdo->query($resourceSql)->fetchAll(PDO::FETCH_ASSOC);
 
-// Employee movement requests: the selected source Manager / Training Manager receives first-stage approval.
-// The requester can also see the request they submitted. The old/current manager is
-// shown for context but is not the person asked to approve this transfer.
+// Employee movement requests: show only requests assigned to this user's first-stage approval,
+// plus previously decided requests for that same approver.
 $movementSql = "
     SELECT m.*,
            e.name AS employee_name,
@@ -279,35 +300,58 @@ $movementSql = "
            requester.name AS requester_name,
            cm.name AS current_manager_name,
            tm.name AS target_manager_name,
-           sm.name AS source_manager_name, sm.role AS source_manager_role,
            md.name AS manager_decision_name,
-           fd.name AS final_decision_name
+           td.name AS training_decision_name,
+           fd.name AS final_decision_name,
+           COALESCE(NULLIF(m.source_manager_id, 0), m.current_manager_id) AS routing_source_manager_id,
+           (
+               SELECT source_user.role
+               FROM users source_user
+               WHERE source_user.id = COALESCE(NULLIF(m.source_manager_id, 0), m.current_manager_id)
+               LIMIT 1
+           ) AS routing_source_manager_role
     FROM movement_requests m
-    LEFT JOIN employees e ON e.id = m.employee_id
+    INNER JOIN employees e ON e.id = m.employee_id
     LEFT JOIN users requester ON requester.id = m.requested_by
     LEFT JOIN users cm ON cm.id = m.current_manager_id
     LEFT JOIN users tm ON tm.id = m.target_manager_id
-    LEFT JOIN users sm ON sm.id = m.source_manager_id
     LEFT JOIN users md ON md.id = m.manager_decision_by
+    LEFT JOIN users td ON td.id = m.training_decision_by
     LEFT JOIN users fd ON fd.id = m.final_decision_by
-    WHERE 1 = 1
+    ORDER BY m.created_at DESC
 ";
-if ($role === 'manager' && !$canFinalApprove) {
-    $movementSql .= " AND (
-        m.requested_by = {$userId}
-        OR m.source_manager_id = {$userId}
-        OR (m.approval_stage='pending_manager' AND m.target_manager_id={$userId}
-            AND EXISTS (SELECT 1 FROM users src WHERE src.id=m.source_manager_id AND src.role='training_manager'))
-    )";
-} elseif ($role === 'training_manager') {
-    $movementSql .= " AND (
-        m.requested_by = {$userId}
-        OR m.target_training_manager_id = {$userId}
-        OR m.source_manager_id = {$userId}
-    )";
-}
-$movementSql .= " ORDER BY m.created_at DESC";
 $movementRows = $pdo->query($movementSql)->fetchAll(PDO::FETCH_ASSOC);
+
+if ($role === 'manager') {
+    $movementRows = array_values(array_filter(
+        $movementRows,
+        static function (array $movement) use ($userId): bool {
+            if (($movement['approval_stage'] ?? '') === 'pending_manager') {
+                $sourceId = (int)($movement['routing_source_manager_id'] ?? 0);
+                $sourceRole = (string)($movement['routing_source_manager_role'] ?? '');
+                $approverId = ($sourceRole === 'training_manager')
+                    ? (int)($movement['target_manager_id'] ?? 0)
+                    : $sourceId;
+                return $approverId === $userId;
+            }
+            return (int)($movement['manager_decision_by'] ?? 0) === $userId;
+        }
+    ));
+} elseif ($role === 'training_manager') {
+    $movementRows = array_values(array_filter(
+        $movementRows,
+        static function (array $movement) use ($userId): bool {
+            if (($movement['approval_stage'] ?? '') === 'pending_training') {
+                $approverId = (int)($movement['target_training_manager_id'] ?? 0);
+                if ($approverId < 1) {
+                    $approverId = (int)($movement['target_manager_id'] ?? 0);
+                }
+                return $approverId === $userId;
+            }
+            return (int)($movement['training_decision_by'] ?? 0) === $userId;
+        }
+    ));
+}
 
 layout_header('My / Incoming Requests');
 ?>
@@ -316,7 +360,7 @@ layout_header('My / Incoming Requests');
         <div>
             <h5 class="mb-1">Employee Movement Requests</h5>
             <small class="text-muted">
-                Assigned source Managers / Training Managers receive requests when a first-stage decision is required. Both approval and rejection are forwarded to Final Approval with remarks.
+                Operational cross-manager requests go to the source Manager. Operations-to-Training requests go to the selected Training Manager; Training-to-Operations requests go to the destination Manager. Decisions then go to Final Approval.
             </small>
         </div>
         <span class="badge bg-primary"><?= count($movementRows) ?> Requests</span>
@@ -329,7 +373,7 @@ layout_header('My / Incoming Requests');
                     <th>Employee</th>
                     <th>Requested By</th>
                     <th>Current Manager</th>
-                    <th>Source / First Approver</th>
+                    <th>Target Manager</th>
                     <th>Requested Changes</th>
                     <th>Status</th>
                     <th>Manager Decision / Remarks</th>
@@ -356,26 +400,42 @@ layout_header('My / Incoming Requests');
                             $movementDetails[] = $label . ': ' . $m[$field];
                         }
                     }
-                    $managerAssignedId = (($m['source_manager_role'] ?? '') === 'training_manager')
+                    $sourceId = (int)($m['routing_source_manager_id'] ?? 0);
+                    $sourceRole = (string)($m['routing_source_manager_role'] ?? '');
+                    $managerApproverId = ($sourceRole === 'training_manager')
                         ? (int)($m['target_manager_id'] ?? 0)
-                        : (int)($m['source_manager_id'] ?? 0);
-                    $canDecideMovement = ($role === 'manager' && $managerAssignedId === $userId && $m['approval_stage'] === 'pending_manager')
-                        || ($role === 'training_manager' && (int)($m['target_training_manager_id'] ?? 0) === $userId && $m['approval_stage'] === 'pending_training');
+                        : $sourceId;
+                    $trainingApproverId = (int)($m['target_training_manager_id'] ?? 0);
+                    if ($trainingApproverId < 1) {
+                        $trainingApproverId = (int)($m['target_manager_id'] ?? 0);
+                    }
+                    $canDecideManager = $role === 'manager'
+                        && $managerApproverId === $userId
+                        && ($m['approval_stage'] ?? '') === 'pending_manager';
+                    $canDecideTraining = $role === 'training_manager'
+                        && $trainingApproverId === $userId
+                        && ($m['approval_stage'] ?? '') === 'pending_training';
+                    $canDecideMovement = $canDecideManager || $canDecideTraining;
                     ?>
                     <tr>
                         <td><strong><?= e($m['request_code']) ?></strong></td>
-                        <td><?= e(!empty($m['employee_id']) ? (($m['emp_code'] ?? '') . ' - ' . ($m['employee_name'] ?? '')) : 'New Resource (No employee selected)') ?></td>
+                        <td><?= e(($m['emp_code'] ?? '') . ' - ' . ($m['employee_name'] ?? '')) ?></td>
                         <td><?= e($m['requester_name'] ?? '—') ?></td>
                         <td><?= e($m['current_manager_name'] ?? '—') ?></td>
-                        <td><?= e($m['source_manager_name'] ?? $m['target_manager_name'] ?? '—') ?></td>
+                        <td><?= e($m['target_manager_name'] ?? '—') ?></td>
                         <td><?= e(implode(' | ', $movementDetails)) ?></td>
                         <td><?= e(ucwords(str_replace('_', ' ', $m['approval_stage']))) ?></td>
                         <td>
-                            <?php if (!empty($m['manager_decision'])): ?>
+                            <?php if (!empty($m['training_decision'])): ?>
+                                <strong>Training: <?= e(ucfirst($m['training_decision'])) ?></strong>
+                                <br><small><?= e($m['training_decision_name'] ?? '') ?>: <?= e($m['training_reason'] ?? '') ?></small>
+                            <?php elseif (!empty($m['manager_decision'])): ?>
                                 <strong><?= e(ucfirst($m['manager_decision'])) ?></strong>
                                 <br><small><?= e($m['manager_decision_name'] ?? '') ?>: <?= e($m['manager_reason'] ?? '') ?></small>
+                            <?php elseif (($m['approval_stage'] ?? '') === 'pending_training'): ?>
+                                <span class="text-muted">Awaiting Training Manager</span>
                             <?php else: ?>
-                                <span class="text-muted">Awaiting first-stage decision</span>
+                                <span class="text-muted">Awaiting assigned Manager</span>
                             <?php endif; ?>
                             <?php if (!empty($m['final_reason'])): ?>
                                 <br><small>Final: <?= e($m['final_reason']) ?></small>
@@ -393,8 +453,10 @@ layout_header('My / Incoming Requests');
                                         <button name="action" value="reject" class="btn btn-sm btn-danger">Reject</button>
                                     </div>
                                 </form>
-                            <?php elseif (in_array($m['approval_stage'], ['pending_manager','pending_training'], true)): ?>
-                                <span class="text-muted">Waiting for assigned Manager / Training Manager</span>
+                            <?php elseif ($m['approval_stage'] === 'pending_training'): ?>
+                                <span class="text-muted">Waiting for assigned Training Manager</span>
+                            <?php elseif ($m['approval_stage'] === 'pending_manager'): ?>
+                                <span class="text-muted">Waiting for assigned Manager</span>
                             <?php elseif ($m['approval_stage'] === 'pending_final'): ?>
                                 <span class="badge bg-warning text-dark">Sent to Final Approval</span>
                             <?php else: ?>

@@ -118,7 +118,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $newRole=$employee['employee_role'] ?? $resourceRole;
             $newStatus=$reason==='Bench' ? 'Bench' : ($employee['status'] ?? 'New Joining');
 
-            if ($reason==='Replacement') {
+            if (in_array($reason, ['Replacement', 'Bench'], true)) {
                 $newShift=trim((string)($_POST['shift_time'] ?? ''));
                 if ($newShift==='Custom Shift') {
                     $a=(string)($_POST['custom_start'] ?? ''); $b=(string)($_POST['custom_end'] ?? '');

@@ -69,4 +69,14 @@ The updated PHP files have passed PHP syntax checks. Live database behaviour and
 - Dashboard and resource counts are grouped by Manager + Process and use distinct employee IDs so multiple TL mappings cannot multiply counts. A TL resource record is counted once in the Process stored on that employee record (for example, the separate TL resource Process K).
 - Back up the database and run `database/migration_ownership_model.sql` before deploying code changes.
 - Use `resource_audit.php` to review employee/master ownership consistency; it is read-only.
-# Unire_RMS
+
+
+## Workflow corrections (December 2026)
+
+- Training Managers can nominate a Training employee as Resigned; HR then processes the resignation in Exit & Leave Management.
+- A Training Manager can submit Replacement / Bench movement requests for a Training employee to an operational Manager. The destination Manager reviews first, followed by Final Approval. Replacement changes the employee to Working; Bench remains Non-Billable.
+- HR process-change notifications are created only after a final approval successfully changes the employee Process. HR acknowledgement is handled separately and does not require an employee ID in the acknowledgement POST.
+- Manager Bench approval is stored as a percentage of the Manager's current active Billable employees. The whole-number count is recalculated dynamically and excludes Non-Billable employees.
+- Dashboard and Process Management active resource counts exclude Left, Resigned, Absconding, Long Leave, Asked to Leave and Terminated records, and exclude account-status Left records.
+
+For an existing database, back up the database and run `database/migration_exit_bench_notifications.sql` once. The supplied `database/schema.sql` is a schema-only file based on the Nov 30, 2026 database export and includes the current tables/columns; do not import it over an existing live database.

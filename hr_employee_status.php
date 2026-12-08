@@ -12,9 +12,24 @@ $reasons = [
     'Lack of Recognition', 'Reported bullying or harassment',
     'Employee preferred not to disclose'
 ];
-$subcategories = ['Long Leave', 'Absconding', 'Terminated', 'Asked to Leave'];
+$subcategories = ['Normal Resigned', 'Long Leave', 'Absconding', 'Terminated', 'Asked to Leave'];
 $msg = '';
 $kind = 'success';
+
+// Per-HR-user acknowledgement for successfully approved process changes.
+$pdo->exec("CREATE TABLE IF NOT EXISTS hr_process_change_notifications (
+    movement_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    employee_id INT UNSIGNED NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_hr_process_change_employee (employee_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+$pdo->exec("CREATE TABLE IF NOT EXISTS hr_process_change_acknowledgements (
+    movement_id BIGINT UNSIGNED NOT NULL,
+    hr_user_id INT UNSIGNED NOT NULL,
+    acknowledged_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (movement_id, hr_user_id),
+    KEY idx_hr_process_ack_user (hr_user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 
 // Active Training Managers and their active TLs are used by the HR rehire form.
 $trainingManagers = $pdo->query("SELECT id,name FROM users WHERE role='training_manager' AND is_active=1 ORDER BY name")
@@ -30,7 +45,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($employeeId < 1) throw new RuntimeException('Invalid employee selected.');
 
         $pdo->beginTransaction();
-        $find = $pdo->prepare("SELECT id,emp_code,name,status,doj,left_date,manager_id,tl_name,process_name,process_code,billing_type,account_status,exit_case FROM employees WHERE id=? FOR UPDATE");
+        $find = $pdo->prepare("SELECT id,emp_code,name,status,doj,left_date,manager_id,tl_name,process_name,process_code,billing_type,account_status,exit_case,rehire_allowed FROM employees WHERE id=? FOR UPDATE");
         $find->execute([$employeeId]);
         $employee = $find->fetch(PDO::FETCH_ASSOC);
         if (!$employee) throw new RuntimeException('Employee not found.');
@@ -41,6 +56,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $reason = trim((string)($_POST['reason'] ?? ''));
             $notes = trim((string)($_POST['notes'] ?? ''));
             $leftDate = trim((string)($_POST['left_date'] ?? ''));
+            $rehireAllowed = isset($_POST['do_not_rehire']) ? 0 : 1;
 
             if ($employee['status'] !== 'Resigned') {
                 throw new RuntimeException('Only employees marked Resigned can be moved to the Left register.');
@@ -51,19 +67,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $dateObj = DateTime::createFromFormat('Y-m-d', $leftDate);
             if (!$dateObj || $dateObj->format('Y-m-d') !== $leftDate) throw new RuntimeException('Please select a valid Left Date.');
 
-            $update = $pdo->prepare("UPDATE employees SET status='Left', exit_subcategory=?, exit_case='Non-active', account_status='Left', left_date=? WHERE id=?");
-            $update->execute([$subcategory, $leftDate, $employeeId]);
+            $update = $pdo->prepare("UPDATE employees SET status='Left', exit_subcategory=?, exit_case='Non-active', account_status='Left', left_date=?, rehire_allowed=? WHERE id=?");
+            $update->execute([$subcategory, $leftDate, $rehireAllowed, $employeeId]);
 
             $history = $pdo->prepare("INSERT INTO employee_exit_history (employee_id,old_status,new_status,subcategory,reason,notes,changed_by) VALUES (?,?,'Left',?,?,?,?)");
             $history->execute([$employeeId, (string)$employee['status'], $subcategory, $reason, ($notes !== '' ? $notes : null), (int)$user['id']]);
             audit($pdo, (int)$user['id'], 'employee_exit_status_updated', $employeeId,
                 ['status' => $employee['status'], 'left_date' => $employee['left_date']],
-                ['category' => 'Left', 'subcategory' => $subcategory, 'status' => 'Left', 'left_date' => $leftDate, 'reason' => $reason, 'notes' => $notes]);
+                ['category' => 'Left', 'subcategory' => $subcategory, 'status' => 'Left', 'left_date' => $leftDate, 'rehire_allowed' => $rehireAllowed, 'reason' => $reason, 'notes' => $notes]);
             $pdo->commit();
-            $msg = 'Employee moved to Left register successfully. Rehire option is now available in the historical register.';
+            $msg = $rehireAllowed
+                ? 'Employee moved to Left register. Rehire is available in the historical register.'
+                : 'Employee moved to Left register and marked Not to Rehire. Rehire is disabled.';
+        } elseif ($action === 'ack_process_change') {
+            $movementId = (int)($_POST['movement_id'] ?? 0);
+            if ($movementId < 1) throw new RuntimeException('Invalid process-change notification.');
+            $exists = $pdo->prepare("SELECT movement_id FROM hr_process_change_notifications WHERE movement_id=?");
+            $exists->execute([$movementId]);
+            if (!$exists->fetchColumn()) throw new RuntimeException('This process-change notification is no longer available.');
+            $ack = $pdo->prepare("INSERT IGNORE INTO hr_process_change_acknowledgements (movement_id,hr_user_id) VALUES (?,?)");
+            $ack->execute([$movementId, (int)$user['id']]);
+            $pdo->commit();
+            $msg = 'Employee process change marked as updated.';
         } elseif ($action === 'rehire_training') {
             if ($employee['status'] !== 'Left' || ($employee['account_status'] ?? '') !== 'Left') {
                 throw new RuntimeException('Only employees in the Left register can be rehired.');
+            }
+            if ((int)($employee['rehire_allowed'] ?? 1) !== 1) {
+                throw new RuntimeException('This employee is marked Not to Rehire. HR cannot reactivate this record.');
             }
             $joiningDate = trim((string)($_POST['joining_date'] ?? ''));
             $trainingManagerId = (int)($_POST['training_manager_id'] ?? 0);
@@ -118,7 +149,7 @@ $pendingRows = $pdo->query("
 ")->fetchAll(PDO::FETCH_ASSOC);
 
 $leftRows = $pdo->query(" 
-    SELECT e.id,e.emp_code,e.name,e.status,e.account_status,e.exit_subcategory,e.doj,e.left_date,e.manager_id,
+    SELECT e.id,e.emp_code,e.name,e.status,e.account_status,e.rehire_allowed,e.exit_subcategory,e.doj,e.left_date,e.manager_id,
            e.process_name,e.tl_name,u.name AS manager_name,
            h.reason AS latest_reason,h.notes AS latest_notes,h.changed_at AS latest_changed_at,
            actor.name AS changed_by_name
@@ -129,6 +160,27 @@ $leftRows = $pdo->query("
     WHERE EXISTS (SELECT 1 FROM employee_exit_history hx WHERE hx.employee_id=e.id AND hx.new_status='Left')
     ORDER BY h.changed_at DESC,e.name
 ")->fetchAll(PDO::FETCH_ASSOC);
+
+$processChangeRows = $pdo->prepare("
+    SELECT n.movement_id,n.employee_id,n.created_at,em.movement_date,em.reason,em.old_data,em.new_data,
+           e.name,e.emp_code,mr.final_decision_at,approver.name AS final_approver_name
+    FROM hr_process_change_notifications n
+    INNER JOIN employee_movements em ON em.id=n.movement_id
+    INNER JOIN employees e ON e.id=n.employee_id
+    LEFT JOIN movement_requests mr ON mr.id=em.movement_request_id
+    LEFT JOIN users approver ON approver.id=mr.final_decision_by
+    LEFT JOIN hr_process_change_acknowledgements a
+      ON a.movement_id=n.movement_id AND a.hr_user_id=?
+    WHERE a.movement_id IS NULL
+    ORDER BY COALESCE(mr.final_decision_at,n.created_at) DESC,n.movement_id DESC
+");
+$processChangeRows->execute([(int)$user['id']]);
+$processChangeRows = $processChangeRows->fetchAll(PDO::FETCH_ASSOC);
+foreach ($processChangeRows as &$notification) {
+    $notification['old_snapshot'] = json_decode((string)$notification['old_data'], true) ?: [];
+    $notification['new_snapshot'] = json_decode((string)$notification['new_data'], true) ?: [];
+}
+unset($notification);
 
 layout_header('Exit & Leave Management');
 ?>
@@ -155,6 +207,7 @@ layout_header('Exit & Leave Management');
                 <div class="col-12 js-subcategory-wrap" style="display:none"><label class="form-label small mb-1">Subcategory</label><select class="form-select form-select-sm js-subcategory" name="subcategory"><option value="">Select Subcategory</option><?php foreach ($subcategories as $sc): ?><option value="<?= e($sc) ?>"><?= e($sc) ?></option><?php endforeach; ?></select></div>
                 <div class="col-12 js-reason-wrap" style="display:none"><label class="form-label small mb-1">Reason</label><select class="form-select form-select-sm js-reason" name="reason"><option value="">Select Reason</option><?php foreach ($reasons as $reasonOption): ?><option value="<?= e($reasonOption) ?>"><?= e($reasonOption) ?></option><?php endforeach; ?></select></div>
                 <div class="col-12 js-date-wrap" style="display:none"><label class="form-label small mb-1">Left Date</label><input class="form-control form-control-sm" type="date" name="left_date" value="<?= e(date('Y-m-d')) ?>"></div>
+                <div class="col-12"><div class="form-check"><input class="form-check-input" type="checkbox" value="1" name="do_not_rehire" id="noRehire<?= (int)$r['id'] ?>"><label class="form-check-label small" for="noRehire<?= (int)$r['id'] ?>">Not to Rehire (permanent restriction)</label></div></div>
                 <div class="col-12"><textarea class="form-control form-control-sm" name="notes" rows="2" placeholder="Additional notes (optional)"></textarea></div>
                 <div class="col-12"><button class="btn btn-sm btn-primary" type="submit" onclick="return confirm('Move this employee to the Left register?');">Save HR Update</button></div>
             </form></td>
@@ -163,18 +216,52 @@ layout_header('Exit & Leave Management');
 
     <div class="d-flex justify-content-between align-items-center mb-2"><h6 class="mb-0">Left Employees – Historical Register</h6><span class="badge bg-secondary"><?= count($leftRows) ?> Records</span></div>
     <div class="table-responsive"><table class="table table-hover align-middle">
-        <thead><tr><th>Employee</th><th>Previous Manager / Process</th><th>Category</th><th>Subcategory</th><th>Left Date</th><th>Reason</th><th>Notes</th><th>Current Status</th><th>Action</th></tr></thead>
-        <tbody><?php if (!$leftRows): ?><tr><td colspan="9" class="text-center text-muted py-4">No completed Left records found.</td></tr>
+        <thead><tr><th>Employee</th><th>Previous Manager / Process</th><th>Category</th><th>Subcategory</th><th>Left Date</th><th>Reason</th><th>Notes</th><th>Rehire Eligibility</th><th>Current Status</th><th>Action</th></tr></thead>
+        <tbody><?php if (!$leftRows): ?><tr><td colspan="10" class="text-center text-muted py-4">No completed Left records found.</td></tr>
         <?php else: foreach ($leftRows as $r): ?><tr>
             <td><strong><?= e($r['name']) ?></strong><br><small class="text-muted"><?= e($r['emp_code']) ?></small></td>
             <td><?= e($r['manager_name'] ?? '—') ?><br><small class="text-muted"><?= e($r['process_name'] ?? '—') ?></small></td>
             <td>Left</td><td><?= e($r['exit_subcategory'] ?? '—') ?></td><td><?= e($r['left_date'] ?? '—') ?></td>
             <td><?= e($r['latest_reason'] ?? '—') ?></td><td><?= e($r['latest_notes'] ?? '—') ?></td>
+            <td><?php if ((int)($r['rehire_allowed'] ?? 1) === 1): ?><span class="badge bg-success">Rehire Allowed</span><?php else: ?><span class="badge bg-danger">Not to Rehire</span><?php endif; ?></td>
             <td><span class="badge <?= $r['status']==='Left' ? 'bg-secondary' : 'bg-success' ?>"><?= e($r['status']) ?></span></td>
-            <td class="text-nowrap"><?php if ($r['status']==='Left' && ($r['account_status'] ?? '')==='Left'): ?><button type="button" class="btn btn-sm btn-outline-primary js-rehire" data-id="<?= (int)$r['id'] ?>" data-name="<?= e($r['name']) ?>" data-code="<?= e($r['emp_code']) ?>">Rehire</button><?php else: ?><span class="text-muted small">Already active</span><?php endif; ?></td>
+            <td class="text-nowrap"><?php if ($r['status']==='Left' && ($r['account_status'] ?? '')==='Left' && (int)($r['rehire_allowed'] ?? 1) === 1): ?><button type="button" class="btn btn-sm btn-outline-primary js-rehire" data-id="<?= (int)$r['id'] ?>" data-name="<?= e($r['name']) ?>" data-code="<?= e($r['emp_code']) ?>">Rehire</button><?php elseif ((int)($r['rehire_allowed'] ?? 1) !== 1): ?><span class="text-danger small fw-semibold">Not to Rehire</span><?php else: ?><span class="text-muted small">Already active</span><?php endif; ?></td>
         </tr><?php endforeach; endif; ?></tbody>
     </table></div>
 </div>
+
+<?php if ($processChangeRows): ?>
+<div class="modal fade" id="hrProcessChangeModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-xl modal-dialog-scrollable"><div class="modal-content">
+    <div class="modal-header">
+      <h5 class="modal-title">Recently Approved Process Changes <span class="badge bg-info text-dark"><?= count($processChangeRows) ?></span></h5>
+      <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+    </div>
+    <div class="modal-body">
+      <p class="small text-muted">These employees have been moved to a different process after Final Approval. Click Update after HR has updated the employee details in Keka. Each HR user acknowledges these items separately.</p>
+      <div class="table-responsive"><table class="table table-hover align-middle">
+        <thead><tr><th>Employee</th><th>Old Process</th><th>New Process</th><th>Final Approved</th><th>Approved By</th><th>Action</th></tr></thead><tbody>
+        <?php foreach ($processChangeRows as $n):
+          $oldSnap=$n['old_snapshot']; $newSnap=$n['new_snapshot']; ?>
+          <tr data-movement-id="<?= (int)$n['movement_id'] ?>">
+            <td><strong><?= e($n['name']) ?></strong><br><small class="text-muted"><?= e($n['emp_code']) ?></small></td>
+            <td><?= e(($oldSnap['process_name'] ?? '—') . (!empty($oldSnap['process_code']) ? ' / '.$oldSnap['process_code'] : '')) ?></td>
+            <td><strong><?= e(($newSnap['process_name'] ?? '—') . (!empty($newSnap['process_code']) ? ' / '.$newSnap['process_code'] : '')) ?></strong></td>
+            <td><?= e($n['final_decision_at'] ?? $n['movement_date'] ?? '—') ?></td>
+            <td><?= e($n['final_approver_name'] ?? '—') ?></td>
+            <td><form method="post" class="m-0"><?= csrf_field() ?>
+              <input type="hidden" name="action" value="ack_process_change">
+              <input type="hidden" name="movement_id" value="<?= (int)$n['movement_id'] ?>">
+              <button type="submit" class="btn btn-sm btn-success">Mark Updated in Keka</button>
+            </form></td>
+          </tr>
+        <?php endforeach; ?>
+        </tbody></table></div>
+    </div>
+    <div class="modal-footer"><small class="text-muted me-auto">The popup closes automatically when all listed employees are acknowledged.</small><button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button></div>
+  </div></div>
+</div>
+<?php endif; ?>
 
 <div class="modal fade" id="rehireTrainingModal" tabindex="-1" aria-hidden="true">
   <div class="modal-dialog modal-lg modal-dialog-scrollable"><div class="modal-content">
@@ -197,6 +284,93 @@ layout_header('Exit & Leave Management');
   </div></div>
 </div>
 <script>
+let processChangeModalEl = document.getElementById('hrProcessChangeModal');
+
+function showProcessChangeModal() {
+    processChangeModalEl = document.getElementById('hrProcessChangeModal');
+    if (!processChangeModalEl) return;
+
+    if (window.bootstrap && window.bootstrap.Modal) {
+        window.bootstrap.Modal.getOrCreateInstance(processChangeModalEl).show();
+    } else {
+        // Bootstrap JS may be loaded by layout_footer after this page script.
+        processChangeModalEl.classList.add('show');
+        processChangeModalEl.style.display = 'block';
+        processChangeModalEl.removeAttribute('aria-hidden');
+        document.body.classList.add('modal-open');
+        if (!document.getElementById('hrProcessChangeFallbackBackdrop')) {
+            const backdrop = document.createElement('div');
+            backdrop.id = 'hrProcessChangeFallbackBackdrop';
+            backdrop.className = 'modal-backdrop fade show';
+            document.body.appendChild(backdrop);
+        }
+    }
+}
+
+document.addEventListener('DOMContentLoaded', showProcessChangeModal, { once: true });
+window.addEventListener('load', showProcessChangeModal, { once: true });
+
+// Check for final approvals while HR keeps this page open.
+// Only the notification modal is refreshed; the rest of the page and unsaved form data stay intact.
+let processNotificationCheckRunning = false;
+async function checkForNewProcessApprovals() {
+    if (processNotificationCheckRunning || document.hidden) return;
+    processNotificationCheckRunning = true;
+    try {
+        const response = await fetch(window.location.href, {
+            method: 'GET',
+            cache: 'no-store',
+            credentials: 'same-origin',
+            headers: { 'X-Requested-With': 'XMLHttpRequest' }
+        });
+        if (!response.ok) return;
+
+        const html = await response.text();
+        const parsed = new DOMParser().parseFromString(html, 'text/html');
+        const incomingModal = parsed.getElementById('hrProcessChangeModal');
+        if (!incomingModal) return;
+
+        const currentModal = document.getElementById('hrProcessChangeModal');
+        const currentIds = new Set(
+            Array.from(currentModal?.querySelectorAll('[data-movement-id]') || [])
+                .map(node => node.getAttribute('data-movement-id'))
+        );
+        const incomingIds = Array.from(
+            incomingModal.querySelectorAll('[data-movement-id]')
+        ).map(node => node.getAttribute('data-movement-id'));
+        const hasNewNotification = incomingIds.some(id => !currentIds.has(id));
+
+        if (hasNewNotification) {
+            const replaceAndShow = function () {
+                const activeModal = document.getElementById('hrProcessChangeModal');
+                const freshModal = document.importNode(incomingModal, true);
+
+                if (activeModal) activeModal.replaceWith(freshModal);
+                else document.body.appendChild(freshModal);
+
+                processChangeModalEl = document.getElementById('hrProcessChangeModal');
+                showProcessChangeModal();
+            };
+
+            if (currentModal && window.bootstrap && window.bootstrap.Modal) {
+                const instance = window.bootstrap.Modal.getInstance(currentModal);
+                if (instance && currentModal.classList.contains('show')) {
+                    currentModal.addEventListener('hidden.bs.modal', replaceAndShow, { once: true });
+                    instance.hide();
+                } else {
+                    replaceAndShow();
+                }
+            } else {
+                replaceAndShow();
+            }
+        }
+    } catch (error) {
+        // Silent retry on the next interval; do not interrupt HR's work.
+    } finally {
+        processNotificationCheckRunning = false;
+    }
+}
+window.setInterval(checkForNewProcessApprovals, 15000);
 const rehireTls = <?= json_encode($trainingTls, JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT) ?>;
 document.querySelectorAll('.js-category').forEach(function(category){
     const form=category.closest('form'), subWrap=form.querySelector('.js-subcategory-wrap'), reasonWrap=form.querySelector('.js-reason-wrap'), dateWrap=form.querySelector('.js-date-wrap');

@@ -18,7 +18,7 @@ if ($id) {
     }
     // Once a Manager nominates an employee as Resigned, HR owns the exit workflow.
     // Prevent direct URL access from editing that employee or changing the status back.
-    if ((current_user()['role'] ?? '') === 'manager' && in_array((string)($row['status'] ?? ''), ['Resigned','Left','Absconding','Long Leave','Asked to Leave','Terminated'], true)) {
+    if (in_array((current_user()['role'] ?? ''), ['manager','training_manager'], true) && in_array((string)($row['status'] ?? ''), ['Resigned','Left','Absconding','Long Leave','Asked to Leave','Terminated'], true)) {
         http_response_code(403);
         exit('This employee has been handed over to HR for exit processing.');
     }
@@ -27,9 +27,11 @@ if ($id) {
 $currentRole = (string)(current_user()['role'] ?? '');
 // Managers can only nominate a resignation. HR handles all leave/exit classifications.
 if ($currentRole === 'manager') {
-    $statuses = ['Working', 'Bench', 'Resigned'];
+    // Managers can move legacy Bench employees to Working or nominate Resigned.
+    $statuses = ['Working', 'Resigned'];
 } elseif ($currentRole === 'training_manager') {
-    $statuses = ['Training'];
+    // Training Managers can manage Training team status as well as Working / Resigned.
+    $statuses = ['Working', 'Resigned', 'Training'];
 } else {
     $statuses = ['Working', 'Bench', 'Training', 'Resigned'];
 }
@@ -288,7 +290,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit('Managers cannot create new employees.');
         }
         foreach ([
-            'manager_id', 'designation', 'department', 'employee_role',
+            // Managers cannot alter employee identity, joining details, designation,
+            // ownership, or process/flow allocation. HR/Admin retain full control.
+            'emp_code', 'name', 'doj', 'manager_id', 'designation', 'department', 'employee_role',
             'process_name', 'process_code', 'seat_number',
             'shift_time', 'working_days', 'week_offs', 'floor_id', 'block_id'
         ] as $locked) {
@@ -298,11 +302,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $actorRole = (string)(current_user()['role'] ?? '');
     if ($actorRole === 'manager') {
-        if (!in_array((string)($data['status'] ?? ''), ['Working', 'Bench', 'Resigned'], true)) {
-            throw new RuntimeException('Managers can select only Working, Bench or Resigned. HR manages Long Leave, Absconding and final exit statuses.');
+        // Bench is not a selectable status. Existing Bench records can be changed to Working or Resigned.
+        if (!in_array((string)($data['status'] ?? ''), ['Working', 'Resigned'], true)) {
+            throw new RuntimeException('Managers can select only Working or Resigned. HR manages leave and final exit statuses.');
         }
     } elseif ($actorRole === 'training_manager') {
-        $data['status'] = 'Training';
+        if (!in_array((string)($data['status'] ?? ''), ['Working', 'Resigned', 'Training'], true)) {
+            throw new RuntimeException('Training Managers can select Working, Resigned or Training.');
+        }
     } elseif (!in_array((string)($data['status'] ?? ''), ['Working', 'Bench', 'Training', 'Resigned'], true)) {
         throw new RuntimeException('Please use HR Exit & Leave Management to update Long Leave, Absconding or final exit statuses.');
     }
@@ -383,8 +390,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     // Billing and employee category rules:
-    // Bench and Training are always Non-Billable. A Training Manager can only
-    // have Training employees. A normal Manager cannot have Training employees.
+    // Bench and Training are always Non-Billable. Employees under a Training Manager
+    // remain Non-Billable, even when their operational status is Working.
     $managerRoleQuery = $pdo->prepare("SELECT role FROM users WHERE id=? AND is_active=1 LIMIT 1");
     $managerRoleQuery->execute([$managerId]);
     $selectedManagerRole = (string)$managerRoleQuery->fetchColumn();
@@ -393,7 +400,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     if ($selectedManagerRole === 'training_manager') {
-        $data['status'] = 'Training';
+        if (!in_array((string)($data['status'] ?? ''), ['Working', 'Resigned', 'Training'], true)) {
+            throw new RuntimeException('Employees assigned to a Training Manager must be Working, Resigned or Training.');
+        }
         $data['billing_type'] = 'Non-Billable';
     } elseif (($data['status'] ?? '') === 'Training') {
         throw new RuntimeException('Training status can only be assigned under a Training Manager.');
@@ -602,15 +611,15 @@ layout_header($layoutTitle);
 
         <div class="col-md-4">
             <label class="form-label required">EMP Code</label>
-            <input class="form-control" name="emp_code" value="<?= e($row['emp_code'] ?? '') ?>" required>
+            <input class="form-control" name="emp_code" value="<?= e($row['emp_code'] ?? '') ?>" required <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'readonly' : '' ?>>
         </div>
         <div class="col-md-8">
             <label class="form-label required">Employee Name</label>
-            <input class="form-control" name="name" value="<?= e($row['name'] ?? '') ?>" required>
+            <input class="form-control" name="name" value="<?= e($row['name'] ?? '') ?>" required <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'readonly' : '' ?>>
         </div>
         <div class="col-md-4">
             <label class="form-label required">Date of Joining</label>
-            <input class="form-control" type="date" name="doj" value="<?= e($row['doj'] ?? '') ?>" required>
+            <input class="form-control" type="date" name="doj" value="<?= e($row['doj'] ?? '') ?>" required <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'readonly' : '' ?>>
         </div>
         <div class="col-md-4">
             <label class="form-label required">Manager</label>
@@ -641,7 +650,7 @@ layout_header($layoutTitle);
         <div class="col-md-4">
             <label class="form-label required">Designation</label>
             <div class="multi-master">
-                <button type="button" class="form-control multi-master-toggle" id="designationToggle">Select Designation</button>
+                <button type="button" class="form-control multi-master-toggle" id="designationToggle" <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'disabled' : '' ?>>Select Designation</button>
                 <div class="multi-master-panel" id="designationPanel" hidden>
                     <input type="search" class="form-control form-control-sm mb-2" id="designationSearch" placeholder="Search designation...">
                     <div id="designationOptions"></div>
@@ -810,7 +819,11 @@ layout_header($layoutTitle);
         <div class="col-md-4">
             <label class="form-label required">Employee Status</label>
             <select class="form-select" name="status" id="employeeStatus" required>
-                <option value="">Select Employee Status</option>
+                <?php if (($row['status'] ?? '') === 'Bench' && $currentRole === 'manager'): ?>
+                    <option value="" selected disabled>Current status: Bench — select Working or Resigned</option>
+                <?php else: ?>
+                    <option value="">Select Employee Status</option>
+                <?php endif; ?>
                 <?php foreach ($statuses as $v): ?>
                     <option value="<?= e($v) ?>" <?= ($row['status'] ?? '') === $v ? 'selected' : '' ?>><?= e($v) ?></option>
                 <?php endforeach; ?>
@@ -823,7 +836,7 @@ layout_header($layoutTitle);
                 <option value="Non-Billable" <?= ($row['billing_type'] ?? '') === 'Non-Billable' ? 'selected' : '' ?>>Non-Billable</option>
                 <option value="Management Resource" <?= ($row['billing_type'] ?? '') === 'Management Resource' ? 'selected' : '' ?>>Management Resource</option>
             </select>
-            <small class="text-muted">Bench and Training are automatically Non-Billable.</small>
+            <!-- <small class="text-muted">Manual Update</small> -->
         </div>
         <div class="col-md-4" id="leftDateWrap" style="<?= ($row['status'] ?? '') === 'Left' ? '' : 'display:none;' ?>">
             <label class="form-label required">Left Date</label>
@@ -1288,7 +1301,7 @@ layout_header($layoutTitle);
     checkboxes.forEach(c => c.addEventListener('change', updateWorkingDays));
     updateWorkingDays();
 
-    const statusSelect = document.getElementById('employeeStatus');
+    const statusSelect = document.getElementById('employeeStatus') || document.querySelector('input[name="status"]');
     const billingType = document.getElementById('billingType');
     const leftDateWrap = document.getElementById('leftDateWrap');
     const leftDate = document.getElementById('leftDate');
@@ -1314,15 +1327,23 @@ layout_header($layoutTitle);
     }
     function enforceTrainingManagerStatus() {
         const selectedOption = managerSelect ? managerSelect.options[managerSelect.selectedIndex] : null;
-        if (selectedOption && selectedOption.dataset.role === 'training_manager') {
-            statusSelect.value = 'Training';
-            statusSelect.disabled = false;
+        const isTrainingManager = !!(selectedOption && selectedOption.dataset.role === 'training_manager');
+        statusSelect.disabled = false;
+
+        // Do not force the status to Training: Training Managers may choose
+        // Working, Resigned or Training. Their resources remain Non-Billable.
+        if (isTrainingManager) {
             billingType.value = 'Non-Billable';
             billingType.disabled = true;
-        } else {
-            statusSelect.disabled = false;
+        } else if (statusSelect.value === 'Training') {
+            statusSelect.value = '';
+            billingType.disabled = false;
         }
         updateAccountStatus();
+        if (isTrainingManager) {
+            billingType.value = 'Non-Billable';
+            billingType.disabled = true;
+        }
     }
     statusSelect.addEventListener('change', updateAccountStatus);
     if (managerSelect) managerSelect.addEventListener('change', enforceTrainingManagerStatus);

@@ -17,15 +17,14 @@ $shiftPresets = [
     '11:00|20:00' => '11:00 AM - 08:00 PM',
 ];
 
-$managers = $pdo->query("SELECT id, name FROM users WHERE role='manager' AND is_active=1 ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
-
-// Training Manager can raise a resource request for their own mapped Training processes.
-// Keep operational Managers available as alternative request owners as well.
 if ($isTrainingManager) {
-    $managers[] = [
+    // Training Manager can request resources only for their own Training team.
+    $managers = [[
         'id' => (int)$user['id'],
         'name' => (string)$user['name'] . ' (Training Manager)'
-    ];
+    ]];
+} else {
+    $managers = $pdo->query("SELECT id, name FROM users WHERE role='manager' AND is_active=1 ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
 }
 
 // A manager's processes are derived from their TLs and TL-to-process mappings.
@@ -51,7 +50,19 @@ $mappingSql = $pdo->query("
     ORDER BY pm.process_name
 ")->fetchAll(PDO::FETCH_ASSOC);
 foreach ($mappingSql as $mp) {
-    $managerProcesses[(int)$mp['manager_id']][] = [
+    $mappedManagerId = (int)$mp['manager_id'];
+
+    // Never expose operational processes to a Training Manager.
+    if ($isTrainingManager) {
+        if ($mappedManagerId !== (int)$user['id']) {
+            continue;
+        }
+        if (strcasecmp(trim((string)$mp['process_name']), 'Training') !== 0) {
+            continue;
+        }
+    }
+
+    $managerProcesses[$mappedManagerId][] = [
         'id' => (int)$mp['process_id'],
         'name' => $mp['process_name'],
         'code' => $mp['process_code']
@@ -61,7 +72,7 @@ foreach ($mappingSql as $mp) {
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf();
 
-    $managerId = $isManager ? (int)$user['id'] : (int)($_POST['manager_id'] ?? 0);
+    $managerId = ($isManager || $isTrainingManager) ? (int)$user['id'] : (int)($_POST['manager_id'] ?? 0);
     $validManagerIds = array_map(static fn($m) => (int)$m['id'], $managers);
     if (!$managerId || !in_array($managerId, $validManagerIds, true)) {
         http_response_code(422);
@@ -200,13 +211,13 @@ layout_header('New Team Member Request');
 
         <div class="col-md-4">
             <label class="form-label required">Manager</label>
-            <select class="form-select" name="manager_id" id="requestManager" required <?= $isManager ? 'disabled' : '' ?>>
+            <select class="form-select" name="manager_id" id="requestManager" required <?= ($isManager || $isTrainingManager) ? 'disabled' : '' ?>>
                 <option value="">Select Manager</option>
                 <?php foreach ($managers as $m): ?>
                     <option value="<?= (int)$m['id'] ?>" <?= $selectedManagerForForm === (int)$m['id'] ? 'selected' : '' ?>><?= e($m['name']) ?></option>
                 <?php endforeach; ?>
             </select>
-            <?php if ($isManager): ?><input type="hidden" name="manager_id" value="<?= (int)$user['id'] ?>"><?php endif; ?>
+            <?php if ($isManager || $isTrainingManager): ?><input type="hidden" name="manager_id" value="<?= (int)$user['id'] ?>"><?php endif; ?>
         </div>
 
         <div class="col-md-6">

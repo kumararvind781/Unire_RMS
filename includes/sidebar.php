@@ -6,65 +6,62 @@
 $sidebarRole = strtolower(trim((string) ($layoutUser['role'] ?? '')));
 $sidebarRole = str_replace([' ', '-'], '_', $sidebarRole);
 
+// Some user screens may display a combined label such as "Approver + Approver".
+// Treat any role value containing "approver" as the Final Approver role.
+if (strpos($sidebarRole, 'approver') !== false) {
+    $sidebarRole = 'approver';
+}
+
 $sidebarLinks = [
-    ['href' => 'index.php', 'label' => 'Dashboard', 'icon' => '▦', 'roles' => null],
-    ['href' => 'employees.php', 'label' => 'All Employees', 'icon' => '♙', 'roles' => null],
-    ['href' => 'employee_form.php', 'label' => 'Add New Resource', 'icon' => '＋', 'roles' => ['hr', 'admin', 'super_admin']],
-    ['href' => 'bulk_upload.php', 'label' => 'Bulk Upload', 'icon' => '⇧', 'roles' => ['hr', 'admin', 'super_admin']],
-    ['href' => 'hr_employee_status.php', 'label' => 'Exit & Leave Management', 'icon' => '▣', 'roles' => ['hr', 'admin', 'super_admin']],
-    ['href' => 'movement.php', 'label' => 'Employee Movement', 'icon' => '⇄', 'roles' => null],
-    ['href' => 'resource_request.php', 'label' => 'New Team Member Request', 'icon' => '＋', 'roles' => ['manager', 'hr', 'admin', 'super_admin', 'training_manager']],
-    ['href' => 'requests.php', 'label' => 'My / Incoming Requests', 'icon' => '▤', 'roles' => ['manager', 'training_manager', 'hr', 'admin', 'super_admin']],
-    ['href' => 'all_requests.php', 'label' => 'All Requests', 'icon' => '☷', 'roles' => ['admin', 'super_admin', 'approver']],
-    ['href' => 'approvals.php', 'label' => 'Final Approval', 'icon' => '✓', 'roles' => ['approver', 'admin', 'super_admin']],
-    ['href' => 'reports.php', 'label' => 'Reports', 'icon' => '▥', 'roles' => ['hr', 'admin', 'super_admin', 'approver']],
-    ['href' => 'process_management.php', 'label' => 'Process Management', 'icon' => '▦', 'roles' => ['hr', 'admin', 'approver', 'super_admin']],
-    ['href' => 'masters.php', 'label' => 'Master Management', 'icon' => '⚙', 'roles' => ['admin', 'super_admin']],
-    ['href' => 'email_settings.php', 'label' => 'Email Settings', 'icon' => '✉', 'roles' => ['super_admin']],
-    ['href' => 'users.php', 'label' => 'User Management', 'icon' => '♧', 'roles' => ['super_admin']],
-    ['href' => 'audit.php', 'label' => 'Audit Logs', 'icon' => '◷', 'roles' => ['hr', 'admin', 'super_admin', 'approver']],
-    ['href' => 'resource_audit.php', 'label' => 'Resource Data Audit', 'icon' => '⌕', 'roles' => ['hr', 'admin', 'super_admin', 'approver', 'manager']]
+    ['href' => 'index.php', 'label' => 'Dashboard', 'icon' => '▦'],
+    ['href' => 'employees.php', 'label' => 'All Employees', 'icon' => '♙'],
+    ['href' => 'movement.php', 'label' => 'Employee Movement', 'icon' => '⇄'],
+    ['href' => 'requests.php', 'label' => 'My / Incoming Requests', 'icon' => '▤'],
+    ['href' => 'resource_request.php', 'label' => 'New Team Member Request', 'icon' => '＋'],
+    ['href' => 'employee_form.php', 'label' => 'Add New Resource', 'icon' => '＋'],
+    ['href' => 'bulk_upload.php', 'label' => 'Bulk Upload', 'icon' => '⇧'],
+    ['href' => 'hr_employee_status.php', 'label' => 'Exit & Leave Management', 'icon' => '▣'],
+    ['href' => 'all_requests.php', 'label' => 'All Requests', 'icon' => '☷'],
+    ['href' => 'approvals.php', 'label' => 'Final Approval', 'icon' => '✓'],
+    ['href' => 'reports.php', 'label' => 'Reports', 'icon' => '▥'],
+    ['href' => 'process_management.php', 'label' => 'Process Management', 'icon' => '▦'],
+    ['href' => 'masters.php', 'label' => 'Master Management', 'icon' => '⚙'],
+    ['href' => 'email_settings.php', 'label' => 'Email Settings', 'icon' => '✉'],
+    ['href' => 'users.php', 'label' => 'User Management', 'icon' => '♧'],
+    ['href' => 'audit.php', 'label' => 'Audit Logs', 'icon' => '◷'],
+    ['href' => 'resource_audit.php', 'label' => 'Resource Data Audit', 'icon' => '⌕']
 ];
 
-$managerMenu = [
-    'index.php',
-    'employees.php',
-    'movement.php',
-    'resource_request.php',
-    'requests.php',
-    'resource_audit.php'
+// Sidebar visibility only. This does not change backend/page-level permissions.
+$sidebarMaxItemByRole = [
+    'manager' => 4,
+    'training_manager' => 5,
+    'approver' => 10,
+    'admin' => 13,
+    'hr' => 13,
+    'super_admin' => 17
 ];
 
-$trainingManagerMenu = [
-    'index.php',
-    'employees.php',
-    'movement.php',
-    'resource_request.php',
-    'requests.php'
-];
+$sidebarMaxItem = $sidebarMaxItemByRole[$sidebarRole] ?? 0;
+
+// Final Approver should not see New Team Member Request, Add New Resource,
+// Bulk Upload, or Exit & Leave Management. Keep All Requests and Final Approval.
+$sidebarAllowedItems = ($sidebarRole === 'approver')
+    ? [1, 2, 4, 9, 10]
+    : range(1, $sidebarMaxItem);
 
 echo '<aside class="app-sidebar">';
 echo '<div class="sidebar-caption">WORKSPACE</div>';
 echo '<nav class="sidebar-nav">';
 
-foreach ($sidebarLinks as $link) {
-    $href = $link['href'];
+foreach ($sidebarLinks as $index => $link) {
+    $itemNumber = $index + 1;
 
-    if ($sidebarRole === 'super_admin') {
-        $allowed = true;
-    } elseif ($sidebarRole === 'manager') {
-        $allowed = in_array($href, $managerMenu, true);
-    } elseif ($sidebarRole === 'training_manager') {
-        $allowed = in_array($href, $trainingManagerMenu, true);
-    } else {
-        $allowed = $link['roles'] === null ||
-            in_array($sidebarRole, $link['roles'] ?? [], true);
-    }
-
-    if (!$allowed) {
+    if (!in_array($itemNumber, $sidebarAllowedItems, true)) {
         continue;
     }
 
+    $href = $link['href'];
     $active = ($currentPage === $href) ? ' active' : '';
 
     echo '<a class="side-link' . $active . '" href="' . e($href) . '"' .

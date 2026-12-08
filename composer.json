@@ -1,0 +1,11 @@
+{
+  "require": {
+    "php": ">=8.2",
+    "phpoffice/phpspreadsheet": "^2.1"
+  },
+  "autoload": {
+    "classmap": [
+      "includes/"
+    ]
+  }
+}

@@ -4,11 +4,26 @@ declare(strict_types=1);
 require __DIR__ . '/includes/bootstrap.php';
 require_login();
 $approvalUser = current_user();
+
+// HR process-change notification storage. Rejections never create a notification.
+$pdo->exec("CREATE TABLE IF NOT EXISTS hr_process_change_notifications (
+    movement_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+    employee_id INT UNSIGNED NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    KEY idx_hr_process_change_employee (employee_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+$pdo->exec("CREATE TABLE IF NOT EXISTS hr_process_change_acknowledgements (
+    movement_id BIGINT UNSIGNED NOT NULL,
+    hr_user_id INT UNSIGNED NOT NULL,
+    acknowledged_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (movement_id, hr_user_id),
+    KEY idx_hr_process_ack_user (hr_user_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
 $approvalRole = $approvalUser['role'] ?? '';
 $approvalPermissionStmt = $pdo->prepare("SELECT can_final_approve FROM users WHERE id=?");
 $approvalPermissionStmt->execute([(int)($approvalUser['id'] ?? 0)]);
 $approvalFlag = (int)$approvalPermissionStmt->fetchColumn();
-if (!in_array($approvalRole, ['super_admin', 'admin', 'approver'], true) && $approvalFlag !== 1) {
+if (!in_array($approvalRole, ['super_admin', 'admin', 'hr', 'approver'], true) && $approvalFlag !== 1) {
     http_response_code(403);
     exit('You are not authorized to access final approvals.');
 }
@@ -19,7 +34,7 @@ if (!in_array($approvalRole, ['super_admin', 'admin', 'approver'], true) && $app
  * for the approver. Final approval applies the new manager and requested
  * employee details in one transaction.
  */
-function finalize_movement(PDO $pdo, array $r, int $actor, string $decision, string $reason): void
+function finalize_movement(PDO $pdo, array $r, int $actor, string $decision, string $reason): ?array
 {
     $status = $decision === 'approve' ? 'approved' : 'rejected';
 
@@ -34,12 +49,12 @@ function finalize_movement(PDO $pdo, array $r, int $actor, string $decision, str
     ")->execute([$status, $actor, $decision, $reason, (int)$r['id']]);
 
     if ($status !== 'approved') {
-        return;
+        return null;
     }
 
     // "New" is a new resource requirement; there is no existing employee row to update.
     if (empty($r['employee_id'])) {
-        return;
+        return null;
     }
 
     $q = $pdo->prepare("SELECT * FROM employees WHERE id = ? FOR UPDATE");
@@ -104,15 +119,57 @@ function finalize_movement(PDO $pdo, array $r, int $actor, string $decision, str
         (int)$r['id'],
         (string)($r['movement_reason'] ?? 'employee_movement'),
         $r['movement_reason'] . ' | First-stage decision: ' .
-            ($r['manager_decision'] ?? 'not recorded') . ' | Manager remarks: ' .
-            ($r['manager_reason'] ?? '') . ' | Final remarks: ' . $reason,
+            (!empty($r['training_decision']) ? $r['training_decision'] : ($r['manager_decision'] ?? 'not recorded')) .
+            ' | First-stage approver: ' .
+            (!empty($r['training_decision']) ? ($r['training_decided_by'] ?? 'Training Manager') : ($r['manager_decided_by'] ?? 'Manager')) .
+            ' | First-stage remarks: ' .
+            (!empty($r['training_decision']) ? ($r['training_reason'] ?? '') : ($r['manager_reason'] ?? '')) .
+            ' | Final remarks: ' . $reason,
         $r['movement_date'],
         json_encode($old, JSON_UNESCAPED_UNICODE),
         json_encode($new, JSON_UNESCAPED_UNICODE),
         $actor
     ]);
 
+    // Notify HR only when Final Approval actually changes the employee's Process.
+    $oldProcessName = strtolower(trim((string)($old['process_name'] ?? '')));
+    $newProcessName = strtolower(trim((string)($new['process_name'] ?? '')));
+    $oldProcessCode = strtolower(trim((string)($old['process_code'] ?? '')));
+    $newProcessCode = strtolower(trim((string)($new['process_code'] ?? '')));
+    $hrEmailDetails = null;
+    if ($oldProcessName !== $newProcessName || $oldProcessCode !== $newProcessCode) {
+        $movementId = (int)$pdo->lastInsertId();
+        if ($movementId > 0) {
+            $pdo->prepare("INSERT IGNORE INTO hr_process_change_notifications (movement_id,employee_id) VALUES (?,?)")
+                ->execute([$movementId, (int)$r['employee_id']]);
+
+            $managerName = static function (PDO $pdo, int $managerId): string {
+                if ($managerId < 1) return '—';
+                $stmt = $pdo->prepare("SELECT name FROM users WHERE id=? LIMIT 1");
+                $stmt->execute([$managerId]);
+                return (string)($stmt->fetchColumn() ?: '—');
+            };
+
+            $approverStmt = $pdo->prepare("SELECT name FROM users WHERE id=? LIMIT 1");
+            $approverStmt->execute([$actor]);
+            $approverName = (string)($approverStmt->fetchColumn() ?: '—');
+
+            $hrEmailDetails = [
+                'employee_name' => (string)($new['name'] ?? '—'),
+                'employee_code' => (string)($new['emp_code'] ?? '—'),
+                'old_process' => trim((string)($old['process_name'] ?? '') . ' (' . (string)($old['process_code'] ?? '') . ')'),
+                'new_process' => trim((string)($new['process_name'] ?? '') . ' (' . (string)($new['process_code'] ?? '') . ')'),
+                'old_manager' => $managerName($pdo, (int)($old['manager_id'] ?? 0)),
+                'new_manager' => $managerName($pdo, (int)($new['manager_id'] ?? 0)),
+                'approved_at' => date('Y-m-d H:i:s'),
+                'approved_by' => $approverName,
+                'request_code' => (string)($r['request_code'] ?? ''),
+            ];
+        }
+    }
+
     audit($pdo, $actor, 'cross_manager_transfer_approved', (int)$r['employee_id'], $old, $new);
+    return $hrEmailDetails;
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -140,13 +197,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         exit('Select at least one movement request.');
     }
 
+    $hrProcessChangeEmails = [];
     $pdo->beginTransaction();
     try {
         foreach ($ids as $id) {
             $q = $pdo->prepare("
-                SELECT *
-                FROM movement_requests
-                WHERE id = ? AND approval_stage = 'pending_final'
+                SELECT m.*,
+                       md.name AS manager_decided_by,
+                       td.name AS training_decided_by
+                FROM movement_requests m
+                LEFT JOIN users md ON md.id = m.manager_decision_by
+                LEFT JOIN users td ON td.id = m.training_decision_by
+                WHERE m.id = ? AND m.approval_stage = 'pending_final'
                 FOR UPDATE
             ");
             $q->execute([$id]);
@@ -156,7 +218,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 continue;
             }
 
-            finalize_movement($pdo, $r, (int)current_user()['id'], $decision, $reason);
+            $hrDetails = finalize_movement($pdo, $r, (int)current_user()['id'], $decision, $reason);
+            if ($hrDetails !== null) {
+                $hrProcessChangeEmails[] = $hrDetails;
+            }
         }
         $pdo->commit();
     } catch (Throwable $e) {
@@ -167,14 +232,83 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         exit(e($e->getMessage()));
     }
 
-    app_mail(
-        $pdo,
-        $config,
-        'movement_final_decision',
-        "Movement request(s) {$decision}",
-        "The selected final movement decision was: {$decision}.\nFinal approver: " .
-            current_user()['name'] . "\nRemarks: {$reason}"
-    );
+    // HR email is sent only after a successful final approval that changed Process.
+    // First-stage decisions and final rejections never reach this event.
+    if ($hrProcessChangeEmails) {
+        $sections = [];
+        foreach ($hrProcessChangeEmails as $item) {
+            $sections[] =
+                "Employee: {$item['employee_name']} ({$item['employee_code']})\n" .
+                "Request: {$item['request_code']}\n" .
+                "Previous Process: {$item['old_process']}\n" .
+                "New Process: {$item['new_process']}\n" .
+                "Previous Manager: {$item['old_manager']}\n" .
+                "New Manager: {$item['new_manager']}\n" .
+                "Final Approval Date: {$item['approved_at']}\n" .
+                "Approved By: {$item['approved_by']}";
+        }
+        app_mail(
+            $pdo,
+            $config,
+            'hr_process_change_final_approval',
+            'HR Alert: Employee Process Change Approved',
+            "The following employee process change(s) were approved at final stage:\n\n" . implode("\n\n------------------------------\n\n", $sections) . "\n\nThis is an automated notification. Please do not reply."
+        );
+    }
+
+    // Final decision: notify Manager A and Manager A's reporting manager.
+    // Process-change circulation is a separate event with its own configured To/CC/BCC.
+    foreach ($ids as $mailId) {
+        $mailStmt = $pdo->prepare("
+            SELECT m.*, e.name AS employee_name, e.emp_code,
+                   cm.name AS current_manager, tm.name AS target_manager,
+                   e.process_name AS current_process_name
+            FROM movement_requests m
+            LEFT JOIN employees e ON e.id=m.employee_id
+            LEFT JOIN users cm ON cm.id=m.current_manager_id
+            LEFT JOIN users tm ON tm.id=m.target_manager_id
+            WHERE m.id=?
+        " );
+        $mailStmt->execute([$mailId]);
+        $mailMovement = $mailStmt->fetch(PDO::FETCH_ASSOC);
+        if (!$mailMovement) continue;
+
+        $managerAEmail = app_user_email($pdo, (int)$mailMovement['requested_by']);
+        $managerAReportingEmails = app_reporting_manager_or_fallback_emails($pdo, (int)$mailMovement['requested_by']);
+        $finalRecipients = array_values(array_unique(array_filter(array_merge(
+            $managerAEmail ? [$managerAEmail] : [], $managerAReportingEmails
+        ))));
+
+        $historyStmt = $pdo->prepare("SELECT old_data,new_data FROM employee_movements WHERE movement_request_id=? ORDER BY id DESC LIMIT 1");
+        $historyStmt->execute([$mailId]);
+        $history = $historyStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+        $oldSnapshot = json_decode((string)($history['old_data'] ?? ''), true);
+        $newSnapshot = json_decode((string)($history['new_data'] ?? ''), true);
+        $oldProcess = is_array($oldSnapshot) ? (string)($oldSnapshot['process_name'] ?? '') : '';
+        $newProcess = is_array($newSnapshot) ? (string)($newSnapshot['process_name'] ?? ($mailMovement['new_process_name'] ?? '')) : (string)($mailMovement['new_process_name'] ?? '');
+        $oldCode = is_array($oldSnapshot) ? (string)($oldSnapshot['process_code'] ?? '') : '';
+        $newCode = is_array($newSnapshot) ? (string)($newSnapshot['process_code'] ?? ($mailMovement['new_process_code'] ?? '')) : (string)($mailMovement['new_process_code'] ?? '');
+        $changed = strtolower(trim($oldProcess)) !== strtolower(trim($newProcess)
+            ) || strtolower(trim($oldCode)) !== strtolower(trim($newCode));
+
+        $mailMovement['old_process_name'] = $oldProcess ?: ($mailMovement['current_process_name'] ?? '-');
+        $mailMovement['new_process_name'] = $newProcess ?: ($mailMovement['new_process_name'] ?? '-');
+        $finalBody = app_movement_email_summary($mailMovement)
+            . "Final Decision: " . strtoupper($decision) . "\nFinal Approver: " . (string)current_user()['name']
+            . "\nFinal Approval Date: " . date('Y-m-d H:i:s') . "\nRemarks: {$reason}\n";
+        $finalBody .= $decision === 'approve'
+            ? "\nFinal approval is complete and the employee movement has been applied in UNIRE RMS.\n"
+            : "\nThe movement request has been rejected. Existing employee details remain unchanged.\n";
+        app_mail($pdo, $config, 'movement_final_decision',
+            "Movement request {$mailMovement['request_code']} - Final " . strtoupper($decision),
+            $finalBody, $finalRecipients);
+
+        if ($decision === 'approve' && $changed) {
+            app_mail($pdo, $config, 'movement_management_process_change',
+                "Process Change Completed: {$mailMovement['employee_name']} ({$mailMovement['emp_code']})",
+                $finalBody . "Process changed from: {$oldProcess} ({$oldCode})\nProcess changed to: {$newProcess} ({$newCode})\nThis is an automated management circulation notification.\n");
+        }
+    }
 
     redirect('approvals.php');
 }
@@ -186,13 +320,15 @@ $rows = $pdo->query("
            u.name AS requester,
            cm.name AS current_manager,
            tm.name AS target_manager,
-           md.name AS manager_decided_by
+           md.name AS manager_decided_by,
+           td.name AS training_decided_by
     FROM movement_requests m
     LEFT JOIN employees e ON e.id = m.employee_id
     LEFT JOIN users u ON u.id = m.requested_by
     LEFT JOIN users cm ON cm.id = m.current_manager_id
     LEFT JOIN users tm ON tm.id = m.target_manager_id
     LEFT JOIN users md ON md.id = m.manager_decision_by
+    LEFT JOIN users td ON td.id = m.training_decision_by
     WHERE m.approval_stage = 'pending_final'
     ORDER BY m.created_at ASC
 ")->fetchAll(PDO::FETCH_ASSOC);
@@ -252,10 +388,16 @@ layout_header('Final Approval');
                             <td><?= e($r['target_manager'] ?? '—') ?></td>
                             <td><?= e(($r['new_process_name'] ?? '—') . ' / ' . ($r['new_tl_name'] ?? '—')) ?></td>
                             <td>
-                                <strong><?= e(ucfirst($r['manager_decision'] ?? 'Not recorded')) ?></strong>
-                                <br><small class="text-muted"><?= e($r['manager_decided_by'] ?? '') ?></small>
+                                <?php
+                                    $isTrainingDecision = !empty($r['training_decision']);
+                                    $firstStageDecision = $isTrainingDecision ? $r['training_decision'] : ($r['manager_decision'] ?? '');
+                                    $firstStageApprover = $isTrainingDecision ? ($r['training_decided_by'] ?? 'Training Manager') : ($r['manager_decided_by'] ?? 'Manager');
+                                    $firstStageRemarks = $isTrainingDecision ? ($r['training_reason'] ?? '') : ($r['manager_reason'] ?? '');
+                                ?>
+                                <strong><?= e($firstStageDecision !== '' ? ucfirst($firstStageDecision) : 'Not recorded') ?></strong>
+                                <br><small class="text-muted"><?= e($firstStageApprover) ?></small>
                             </td>
-                            <td><?= e($r['manager_reason'] ?? '—') ?></td>
+                            <td><?= e($firstStageRemarks !== '' ? $firstStageRemarks : '—') ?></td>
                         </tr>
                     <?php endforeach; ?>
                     </tbody>
@@ -276,7 +418,17 @@ layout_header('Final Approval');
                         <td><?= e($r['request_code']) ?></td>
                         <td><?= e(!empty($r['employee_id']) ? (($r['emp_code'] ?? '') . ' - ' . ($r['employee_name'] ?? '')) : 'New Resource (No employee selected)') ?></td>
                         <td><?= e($r['target_manager'] ?? '—') ?></td>
-                        <td><?= e(ucfirst($r['manager_decision'] ?? '—')) ?>: <?= e($r['manager_reason'] ?? '—') ?></td>
+                        <td>
+                            <?php
+                                $isTrainingDecision = !empty($r['training_decision']);
+                                $firstStageDecision = $isTrainingDecision ? $r['training_decision'] : ($r['manager_decision'] ?? '');
+                                $firstStageApprover = $isTrainingDecision ? ($r['training_decided_by'] ?? 'Training Manager') : ($r['manager_decided_by'] ?? 'Manager');
+                                $firstStageRemarks = $isTrainingDecision ? ($r['training_reason'] ?? '') : ($r['manager_reason'] ?? '');
+                            ?>
+                            <strong><?= e($firstStageDecision !== '' ? ucfirst($firstStageDecision) : 'Not recorded') ?></strong>
+                            <br><small class="text-muted"><?= e($firstStageApprover) ?>:</small>
+                            <?= e($firstStageRemarks !== '' ? $firstStageRemarks : '—') ?>
+                        </td>
                         <td>
                             <form method="post" class="d-flex flex-column flex-lg-row gap-2">
                                 <?= csrf_field() ?>

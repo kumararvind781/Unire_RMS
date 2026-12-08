@@ -30,7 +30,7 @@ $summary = [];
 
 
 
-$statuses = ['Working', 'Bench', 'Training', 'New Joining', 'Rejoin', 'Resigned', 'About to Leave', 'Absconding', 'Long Leave', 'Left'];
+$statuses = ['Working', 'Bench', 'Training', 'Resigned'];
 
 
 
@@ -477,6 +477,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     'status',
 
+                    'floor_code',
+
+                    'block_code',
+
 
 
 
@@ -737,42 +741,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 
 
+                            $newManagerCreated = false;
                             if ($manager) {
-
-
-
-                                if (!in_array($manager['role'], ['manager', 'employee'], true)) {
-
-
-
-                                    throw new RuntimeException("Email '{$managerEmail}' already belongs to another role. Resolve it manually first.");
-
-
-
+                                if (!in_array($manager['role'], ['manager', 'training_manager'], true)) {
+                                    throw new RuntimeException("Email '{$managerEmail}' exists, but its role is not Manager or Training Manager.");
                                 }
-
-
-
-                                $managerId = (int) $manager['id'];
-
-
-
+                                if ((int)$manager['is_active'] !== 1) {
+                                    throw new RuntimeException("Manager '{$managerEmail}' is inactive. Activate the account before uploading employees under this Manager.");
+                                }
+                                $managerId = (int)$manager['id'];
                                 if (strcasecmp(trim($manager['name']), $managerName) !== 0) {
-
-
-
                                     throw new RuntimeException("Manager email '{$managerEmail}' already exists with a different name.");
-
-
-
                                 }
-
-
-
                             } else {
-
-
-
                                 $temporaryPassword = bin2hex(random_bytes(24));
 
 
@@ -785,10 +766,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 
 
-                                $managerId = (int) $pdo->lastInsertId();
-
-
-
+                                $managerId = (int)$pdo->lastInsertId();
+                                $newManagerCreated = true;
                             }
 
 
@@ -857,6 +836,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                             $exactProcess = $processExactLookup->fetch(PDO::FETCH_ASSOC);
 
+                            if ($exactProcess && (int)$exactProcess['is_active'] !== 1) {
+                                throw new RuntimeException("Process '{$processName}' [{$processCode}] exists but is inactive in Process Master. Reactivate it before uploading.");
+                            }
                             $processId = $exactProcess ? (int)$exactProcess['id'] : 0;
 
 
@@ -916,13 +898,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 
 
-                            if ($floorCode !== '' || $blockCode !== '') {
+                            if ($floorCode === '' || $blockCode === '') {
+                                throw new RuntimeException('Floor Code and Block Code are mandatory, matching the Employee Form.');
+                            }
 
-                                if ($floorCode === '' || $blockCode === '') {
-
-                                    throw new RuntimeException('Floor Code and Block Code must both be provided, or both left blank.');
-
-                                }
+                            if ($floorCode !== '' && $blockCode !== '') {
 
 
 
@@ -1004,24 +984,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 
 
+                            $managerRole = $newManagerCreated ? 'manager' : (string)($manager['role'] ?? '');
+                            if (!in_array($managerRole, ['manager', 'training_manager'], true)) {
+                                throw new RuntimeException('Selected Manager must have Manager or Training Manager role.');
+                            }
+                            if ($managerRole === 'training_manager' && !in_array($status, ['Working', 'Resigned', 'Training'], true)) {
+                                throw new RuntimeException('Employees under a Training Manager can be Working, Resigned or Training only.');
+                            }
+                            if ($managerRole !== 'training_manager' && $status === 'Training') {
+                                throw new RuntimeException('Training status can only be assigned under a Training Manager.');
+                            }
+
                             $billingType = trim($row['billing_type'] ?? '');
-
-                            if ($billingType === '') {
-
-                                $billingType = in_array($status, ['Bench', 'Training'], true) ? 'Non-Billable' : 'Billable';
-
-                            }
-
-                            if (!in_array($billingType, ['Billable', 'Non-Billable', 'Management Resource'], true)) {
-
+                            if ($billingType !== '' && !in_array($billingType, ['Billable', 'Non-Billable', 'Management Resource'], true)) {
                                 throw new RuntimeException('Invalid Billing Type. Allowed: Billable, Non-Billable, Management Resource.');
-
                             }
-
-                            if (in_array($status, ['Bench', 'Training'], true)) {
-
+                            if ($managerRole === 'training_manager' || in_array($status, ['Bench', 'Training', 'Resigned'], true)) {
                                 $billingType = 'Non-Billable';
-
+                            } else {
+                                $billingType = ($billingType !== '') ? $billingType : 'Billable';
                             }
 
 
@@ -1031,14 +1012,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 
                             $shiftTime = trim($row['shift_time'] ?? '');
-
-
-
-                            if ($shiftTime === '')
-
-
-
+                            if ($shiftTime === '') {
                                 throw new RuntimeException('Shift Time is required (example: 09:30 AM - 06:30 PM).');
+                            }
+                            if (!preg_match('/^(.+?)\s+-\s+(.+)$/', $shiftTime, $shiftMatch)) {
+                                throw new RuntimeException('Invalid Shift Time. Use format: 09:30 AM - 06:30 PM.');
+                            }
+                            $shiftStart = strtotime(trim($shiftMatch[1]));
+                            $shiftEnd = strtotime(trim($shiftMatch[2]));
+                            if ($shiftStart === false || $shiftEnd === false || $shiftEnd <= $shiftStart) {
+                                throw new RuntimeException('Invalid Shift Time. Shift End Time must be later than Shift Start Time.');
+                            }
+                            $shiftTime = date('h:i A', $shiftStart) . ' - ' . date('h:i A', $shiftEnd);
 
 
 
@@ -1104,26 +1089,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 
 
-                            // Validate TL before accessing its fields
-
-
-
-                            if (!is_array($selectedTl) || empty($selectedTl['tl_name'])) {
-
-
-
-                                throw new RuntimeException(
-
-
-
-                                    "Line {$lineNumber}: TL '{$tlName}' was not found under Manager Email '{$managerEmail}'. Please verify the Manager-TL mapping."
-
-
-
-                                );
-
-
-
+                            // TL is optional. If supplied, it must resolve to an active TL owned by the selected Manager.
+                            if ($tlName !== '' && (!is_array($selectedTl) || empty($selectedTl['tl_name']))) {
+                                throw new RuntimeException("TL '{$tlName}' was not found under Manager Email '{$managerEmail}'. Please verify the Manager-TL mapping.");
                             }
 
 
@@ -1254,19 +1222,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 
 
-                                'week_offs' => isset($headerMap['week_offs']) && trim($row['week_offs'] ?? '') !== ''
-
-
-
-                                    ? normalize_csv_tags($row['week_offs'])
-
-
-
-                                    : implode(', ', $weekOffs),
-
-
-
-                                'exit_case' => in_array($status, ['Long Leave', 'Left', 'Absconding'], true) ? 'Non-active' : 'Active'
+                                'week_offs' => implode(', ', $weekOffs),
+                                'left_date' => null,
+                                'exit_case' => ($status === 'Resigned') ? 'Non-active' : 'Active'
 
 
 
@@ -1562,7 +1520,7 @@ layout_header('Bulk Upload');
 
 
 
-        <small class="text-muted d-block mb-3">Required additional column: manager_name. Seat Number, Floor Code, Block Code, System Expertise and Destinations are optional. If Floor Code / Block Code are supplied, both must be valid. Excel workbook ko CSV UTF-8 format mein save karein.</small>
+        <small class="text-muted d-block mb-3">Manager Name and Manager Email are required. TL is optional. Floor Code and Block Code are mandatory and must exist in Master Management. Seat Number, System Expertise and Destinations are optional. Status must be Working, Bench, Training (Training Manager only), or Resigned. Excel workbook ko CSV UTF-8 format mein save karein.</small>
 
 
 
