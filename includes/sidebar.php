@@ -1,13 +1,11 @@
 <?php
 // Variables are supplied by layout_header():
-// $layoutUser = current_user();
-// $currentPage = basename($_SERVER['PHP_SELF'] ?? 'index.php');
+// $layoutUser, $currentPage and the application's PDO connection.
 
 $sidebarRole = strtolower(trim((string) ($layoutUser['role'] ?? '')));
 $sidebarRole = str_replace([' ', '-'], '_', $sidebarRole);
 
-// Some user screens may display a combined label such as "Approver + Approver".
-// Treat any role value containing "approver" as the Final Approver role.
+// Treat combined labels containing "approver" as the Final Approver role.
 if (strpos($sidebarRole, 'approver') !== false) {
     $sidebarRole = 'approver';
 }
@@ -31,6 +29,109 @@ $sidebarLinks = [
     ['href' => 'audit.php', 'label' => 'Audit Logs', 'icon' => '◷'],
     ['href' => 'resource_audit.php', 'label' => 'Resource Data Audit', 'icon' => '⌕']
 ];
+
+// Count only requests currently awaiting a decision from the logged-in user.
+$pendingRequestCount = 0;
+$sidebarUserId = (int) ($layoutUser['id'] ?? 0);
+
+try {
+    global $pdo;
+
+    if ($sidebarUserId > 0 && isset($pdo) && $pdo instanceof PDO) {
+        if ($sidebarRole === 'manager') {
+            $movementCountStmt = $pdo->prepare("
+                SELECT COUNT(*)
+                FROM movement_requests m
+                LEFT JOIN users source_user
+                  ON source_user.id = COALESCE(NULLIF(m.source_manager_id, 0), m.current_manager_id)
+                WHERE m.approval_stage = 'pending_manager'
+                  AND (
+                    CASE
+                      WHEN source_user.role = 'training_manager' THEN m.target_manager_id
+                      ELSE COALESCE(NULLIF(m.source_manager_id, 0), m.current_manager_id)
+                    END
+                  ) = ?
+            ");
+            $movementCountStmt->execute([$sidebarUserId]);
+            $pendingMovementCount = (int) $movementCountStmt->fetchColumn();
+
+            $resourceCountStmt = $pdo->prepare("
+                SELECT COUNT(*)
+                FROM resource_requests
+                WHERE status = 'pending_current_manager'
+                  AND current_manager_id = ?
+            ");
+            $resourceCountStmt->execute([$sidebarUserId]);
+            $pendingResourceCount = (int) $resourceCountStmt->fetchColumn();
+
+            $pendingRequestCount = $pendingMovementCount + $pendingResourceCount;
+
+        } elseif ($sidebarRole === 'training_manager') {
+            $movementCountStmt = $pdo->prepare("
+                SELECT COUNT(*)
+                FROM movement_requests
+                WHERE approval_stage = 'pending_training'
+                  AND COALESCE(NULLIF(target_training_manager_id, 0), target_manager_id) = ?
+            ");
+            $movementCountStmt->execute([$sidebarUserId]);
+            $pendingMovementCount = (int) $movementCountStmt->fetchColumn();
+
+            $resourceCountStmt = $pdo->prepare("
+                SELECT COUNT(*)
+                FROM resource_requests
+                WHERE status = 'pending_current_manager'
+                  AND current_manager_id = ?
+            ");
+            $resourceCountStmt->execute([$sidebarUserId]);
+            $pendingResourceCount = (int) $resourceCountStmt->fetchColumn();
+
+            $pendingRequestCount = $pendingMovementCount + $pendingResourceCount;
+
+        } elseif ($sidebarRole === 'hr') {
+            $stmt = $pdo->query("
+                SELECT COUNT(*)
+                FROM resource_requests
+                WHERE request_type = 'new_hire'
+                  AND status = 'pending_hr'
+            ");
+            $pendingRequestCount = (int) $stmt->fetchColumn();
+
+        } elseif (in_array($sidebarRole, ['admin', 'super_admin'], true)) {
+            $movementCount = (int) $pdo->query("
+                SELECT COUNT(*)
+                FROM movement_requests
+                WHERE approval_stage = 'pending_final'
+            ")->fetchColumn();
+
+            $resourceCount = (int) $pdo->query("
+                SELECT COUNT(*)
+                FROM resource_requests
+                WHERE status = 'pending_final'
+                   OR (request_type = 'new_hire' AND status = 'pending_hr')
+            ")->fetchColumn();
+
+            $pendingRequestCount = $movementCount + $resourceCount;
+
+        } elseif ($sidebarRole === 'approver') {
+            $movementCount = (int) $pdo->query("
+                SELECT COUNT(*)
+                FROM movement_requests
+                WHERE approval_stage = 'pending_final'
+            ")->fetchColumn();
+
+            $resourceCount = (int) $pdo->query("
+                SELECT COUNT(*)
+                FROM resource_requests
+                WHERE status = 'pending_final'
+            ")->fetchColumn();
+
+            $pendingRequestCount = $movementCount + $resourceCount;
+        }
+    }
+} catch (Throwable $e) {
+    // A sidebar count must never prevent the rest of the application from loading.
+    $pendingRequestCount = 0;
+}
 
 // Sidebar visibility only. This does not change backend/page-level permissions.
 $sidebarMaxItemByRole = [
@@ -68,6 +169,13 @@ foreach ($sidebarLinks as $index => $link) {
         ($active !== '' ? ' aria-current="page"' : '') . '>';
     echo '<span class="side-icon" aria-hidden="true">' . e($link['icon']) . '</span>';
     echo '<span>' . e($link['label']) . '</span>';
+
+    if ($href === 'requests.php') {
+        $badgeClass = $pendingRequestCount > 0 ? 'bg-danger' : 'bg-secondary';
+        echo '<span class="badge rounded-pill ' . $badgeClass . ' ms-auto">' .
+            (int) $pendingRequestCount . '</span>';
+    }
+
     echo '</a>';
 }
 

@@ -19,7 +19,113 @@ $quickMode = (string)($_GET['quick'] ?? '') === '1';
 $submittedCode = null;
 $shifts = ['09:30 AM - 06:30 PM','10:00 AM - 07:00 PM','10:30 AM - 07:30 PM','11:00 AM - 08:00 PM'];
 $days = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'];
+
 $msg=''; $kind='';
+
+// Movement history filters (1, 2, 3 or 6 months).
+$historyMonths = (int)($_GET['history_months'] ?? 1);
+if (!in_array($historyMonths, [1, 2, 3, 6], true)) $historyMonths = 1;
+$historySearch = trim((string)($_GET['history_q'] ?? ''));
+
+// Managers and Training Managers see only movements connected to their own account.
+// Admin, Super Admin and Approver can review the complete movement history.
+$historyScopeSql = '';
+$historyScopeArgs = [];
+if ($isManager || $isTrainingManager) {
+    $historyScopeSql = " AND (
+        mr.requested_by = ? OR mr.current_manager_id = ? OR mr.target_manager_id = ?
+        OR mr.source_manager_id = ? OR mr.target_training_manager_id = ?
+    )";
+    $historyScopeArgs = [$uid, $uid, $uid, $uid, $uid];
+}
+
+$historyWhere = " WHERE mr.movement_date >= DATE_SUB(CURDATE(), INTERVAL {$historyMonths} MONTH) " . $historyScopeSql;
+$historyArgs = $historyScopeArgs;
+if ($historySearch !== '') {
+    $historyWhere .= " AND (
+        e.name LIKE ? OR e.emp_code LIKE ? OR mr.request_code LIKE ?
+        OR mr.movement_reason LIKE ? OR mr.new_process_name LIKE ?
+        OR req.name LIKE ? OR src.name LIKE ? OR dst.name LIKE ?
+    )";
+    $term = '%' . $historySearch . '%';
+    array_push($historyArgs, $term, $term, $term, $term, $term, $term, $term, $term);
+}
+
+$historySql = "
+    SELECT mr.id, mr.request_code, mr.movement_date, mr.movement_reason,
+           mr.approval_stage, mr.new_process_name, mr.new_tl_name, mr.new_status,
+           e.name AS employee_name, e.emp_code,
+           req.name AS requested_by_name,
+           src.name AS source_manager_name,
+           dst.name AS target_manager_name
+    FROM movement_requests mr
+    LEFT JOIN employees e ON e.id = mr.employee_id
+    LEFT JOIN users req ON req.id = mr.requested_by
+    LEFT JOIN users src ON src.id = mr.source_manager_id
+    LEFT JOIN users dst ON dst.id = mr.target_manager_id
+    {$historyWhere}
+    ORDER BY mr.movement_date DESC, mr.id DESC
+    LIMIT 250
+";
+$historyStmt = $pdo->prepare($historySql);
+$historyStmt->execute($historyArgs);
+
+$movementHistory = $historyStmt->fetchAll(PDO::FETCH_ASSOC);
+
+// Export the currently filtered movement-history rows as CSV.
+if (($_GET['export_history'] ?? '') === 'csv') {
+    $safeCell = static function ($value): string {
+        $value = (string)($value ?? '');
+        // Prevent spreadsheet formula execution when opening exported CSV files.
+        if ($value !== '' && preg_match('/^[=+\-@\t\r]/', $value)) {
+            $value = "'" . $value;
+        }
+        return $value;
+    };
+
+    header('Content-Type: text/csv; charset=UTF-8');
+    header('Content-Disposition: attachment; filename="movement_history_' . date('Ymd_His') . '.csv"');
+    header('Cache-Control: no-store, no-cache, must-revalidate');
+    echo "\xEF\xBB\xBF";
+    $output = fopen('php://output', 'w');
+    fputcsv($output, ['Date', 'Employee', 'Employee Code', 'Request Code', 'Reason', 'From Manager', 'Requested By', 'To Manager', 'New Process', 'New TL', 'New Status', 'Approval Status']);
+    foreach ($movementHistory as $row) {
+        fputcsv($output, array_map($safeCell, [
+            $row['movement_date'] ?? '',
+            $row['employee_name'] ?? '',
+            $row['emp_code'] ?? '',
+            $row['request_code'] ?? '',
+            $row['movement_reason'] ?? '',
+            $row['source_manager_name'] ?? '',
+            $row['requested_by_name'] ?? '',
+            $row['target_manager_name'] ?? '',
+            $row['new_process_name'] ?? '',
+            $row['new_tl_name'] ?? '',
+            $row['new_status'] ?? '',
+            ucwords(str_replace('_', ' ', (string)($row['approval_stage'] ?? ''))),
+        ]));
+    }
+    fclose($output);
+    exit;
+}
+
+// Top 3 employees with the highest number of approved movements across all time.
+$topMovementSql = "
+    SELECT mr.employee_id, e.name AS employee_name, e.emp_code,
+           COUNT(*) AS movement_count
+    FROM movement_requests mr
+    LEFT JOIN employees e ON e.id = mr.employee_id
+    WHERE mr.approval_stage = 'approved'
+      AND mr.employee_id IS NOT NULL
+      {$historyScopeSql}
+    GROUP BY mr.employee_id, e.name, e.emp_code
+    ORDER BY movement_count DESC, employee_name ASC
+    LIMIT 3
+";
+$topMovementStmt = $pdo->prepare($topMovementSql);
+$topMovementStmt->execute($historyScopeArgs);
+$topMovementEmployees = $topMovementStmt->fetchAll(PDO::FETCH_ASSOC);
+
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf();
@@ -215,7 +321,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $newSystem=$employee['system_expertise'] ?? null;
         $newDestinations=$employee['destinations'] ?? null;
         $newSeat=$employee['seat_number'] ?? null;
-        $code='MV-'.date('ymd').'-'.strtoupper(bin2hex(random_bytes(3)));
+        $codePrefix = 'MV-' . date('ymd') . '-';
+        $code = null;
+        // Use a shorter 4-character suffix and retry if that code already exists.
+        for ($attempt = 0; $attempt < 20; $attempt++) {
+            $candidateCode = $codePrefix . strtoupper(bin2hex(random_bytes(2)));
+            $checkCode = $pdo->prepare('SELECT 1 FROM movement_requests WHERE request_code = ? LIMIT 1');
+            $checkCode->execute([$candidateCode]);
+            if (!$checkCode->fetchColumn()) {
+                $code = $candidateCode;
+                break;
+            }
+        }
+        if ($code === null) {
+            throw new RuntimeException('Could not generate a unique movement request code. Please try again.'); 
+        }
         $columns=['request_code','employee_id','requested_by','current_manager_id','target_manager_id','movement_reason','movement_date','new_designation','new_department','new_role','new_process_name','new_process_code','new_system_expertise','new_destinations','new_status','new_seat_number','new_tl_name','new_shift_time','new_working_days','new_week_offs','new_floor_id','new_block_id','approval_stage','target_training_manager_id','source_manager_id','source_process_id','resource_role','target_tl_id','source_tl_id'];
         $values=[$code,$employeeId ?: null,$uid,$employee['manager_id'] ?? $sourceManagerId,$targetManagerId,$reason,$moveDate,$newDesignation,$newDepartment,$newRole,$newProcessName,$newProcessCode,$newSystem,$newDestinations,$newStatus,$newSeat,$targetTlName,$newShift,$workingDays,$weekOffs,$floorId,$blockId,$stage,$targetTrainingManagerId,$sourceManagerId ?: null,$sourceProcessId ?: null,$resourceRole ?: null,$targetTlId ?: null,$sourceTlId ?: null];
         $pdo->prepare('INSERT INTO movement_requests ('.implode(',',$columns).') VALUES ('.implode(',',array_fill(0,count($columns),'?')).')')->execute($values);
@@ -233,6 +353,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 layout_header('Employee Movement');
 ?>
 <?php if ($msg): ?><div class="alert alert-<?= e($kind) ?>"><?= e($msg) ?></div><?php endif; ?>
+
+<div class="content-card mb-3">
+ <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div><h5 class="mb-1">Top 3 Employees – Most Movements</h5><small class="text-muted">Based on all approved movements (overall).</small></div>
+  <span class="badge bg-light text-dark border">Overall</span>
+ </div>
+ <div class="row g-3">
+ <?php if ($topMovementEmployees): foreach ($topMovementEmployees as $rank => $topEmployee): ?>
+  <div class="col-md-4">
+   <div class="border rounded-3 p-3 h-100 d-flex justify-content-between align-items-center">
+    <div><div class="small text-muted">#<?= $rank+1 ?></div><strong><?= e($topEmployee['employee_name'] ?: 'Employee record unavailable') ?></strong><div class="small text-muted"><?= e($topEmployee['emp_code'] ?: '—') ?></div></div>
+    <div class="text-end"><strong class="fs-4"><?= (int)$topEmployee['movement_count'] ?></strong><div class="small text-muted">Movements</div></div>
+   </div>
+  </div>
+ <?php endforeach; else: ?>
+  <div class="col-12"><div class="text-muted small">No approved movements found in this period.</div></div>
+ <?php endif; ?>
+ </div>
+</div>
+
 <div class="content-card">
  <h5 class="mb-3">Employee Movement</h5>\n  <p class="small text-muted mb-3">Managers can request employees from a Training Manager into their process. Training Managers can request movement of Training team members to an operational Manager / Process; the destination Manager reviews first.</p>
  <form method="post" id="movementForm" class="row g-3"><?= csrf_field() ?>
@@ -270,6 +410,55 @@ layout_header('Employee Movement');
   <div class="col-12"><button class="btn btn-primary px-4" type="submit">Send Movement Request</button></div>
  </form>
 </div>
+
+<div class="content-card mt-3">
+ <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <div><h5 class="mb-1">Movement History</h5><small class="text-muted">Search employee, employee code, request code, reason, process or manager.</small></div>
+  <span class="badge bg-light text-dark border"><?= count($movementHistory) ?> records (maximum 250)</span>
+ </div>
+ <form method="get" class="row g-2 align-items-end mb-3">
+  <?php if ($prefillEmployeeId): ?><input type="hidden" name="employee_id" value="<?= $prefillEmployeeId ?>"><?php endif; ?>
+  <div class="col-lg-6">
+   <label class="form-label">Search History</label>
+   <input class="form-control" type="search" name="history_q" value="<?= e($historySearch) ?>" placeholder="Employee name / code / request / process / manager">
+  </div>
+  <div class="col-lg-3">
+   <label class="form-label">History Period</label>
+   <select class="form-select" name="history_months">
+    <?php foreach ([1,2,3,6] as $months): ?>
+     <option value="<?= $months ?>" <?= $historyMonths===$months?'selected':'' ?>>Last <?= $months ?> Month<?= $months===1?'':'s' ?></option>
+    <?php endforeach; ?>
+   </select>
+  </div>
+  <div class="col-lg-3 d-flex gap-2">
+   <button class="btn btn-primary flex-fill" type="submit">Search</button>
+   <button class="btn btn-success" type="submit" name="export_history" value="csv">Export CSV</button>
+   <a class="btn btn-outline-secondary" href="movement.php<?= $prefillEmployeeId ? '?employee_id='.$prefillEmployeeId : '' ?>">Clear</a>
+  </div>
+ </form>
+ <div class="table-responsive">
+  <table class="table table-sm table-hover align-middle">
+   <thead><tr><th>Date</th><th>Employee</th><th>Request Code</th><th>Reason</th><th>From Manager</th><th>Requested By</th><th>To Manager</th><th>New Process / TL</th><th>Status</th></tr></thead>
+   <tbody>
+   <?php foreach ($movementHistory as $historyRow): ?>
+    <tr>
+     <td class="text-nowrap"><?= e($historyRow['movement_date'] ?? '') ?></td>
+     <td><strong><?= e($historyRow['employee_name'] ?: 'Employee record unavailable') ?></strong><br><small class="text-muted"><?= e($historyRow['emp_code'] ?: '—') ?></small></td>
+     <td><?= e($historyRow['request_code']) ?></td>
+     <td><?= e($historyRow['movement_reason']) ?></td>
+     <td><?= e($historyRow['source_manager_name'] ?: '—') ?></td>
+     <td><?= e($historyRow['requested_by_name'] ?: '—') ?></td>
+     <td><?= e($historyRow['target_manager_name'] ?: '—') ?></td>
+     <td><?= e($historyRow['new_process_name'] ?: '—') ?><br><small class="text-muted"><?= e($historyRow['new_tl_name'] ?: '') ?></small></td>
+     <td><span class="badge bg-light text-dark border"><?= e(ucwords(str_replace('_',' ',(string)$historyRow['approval_stage']))) ?></span></td>
+    </tr>
+   <?php endforeach; ?>
+   <?php if (!$movementHistory): ?><tr><td colspan="9" class="text-center text-muted py-4">No movement history found for this period/search.</td></tr><?php endif; ?>
+   </tbody>
+  </table>
+ </div>
+</div>
+
 <script>
 (() => {
  const tls=<?= json_encode($tls,JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT) ?>;

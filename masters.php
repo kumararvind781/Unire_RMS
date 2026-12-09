@@ -4,6 +4,8 @@ roles(['super_admin', 'admin', 'hr', 'approver']);
 
 $msg = '';
 $kind = '';
+$user = current_user();
+$canManageMasterStatus = in_array(($user['role'] ?? ''), ['admin', 'super_admin'], true);
 $selectedManager = (int)($_POST['manager_id'] ?? 0);
 
 function loadActiveReportingManagers(PDO $pdo): array {
@@ -139,7 +141,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $msg = 'TL details and Reporting Manager updated successfully.';
             $kind = 'success';
 
+        } elseif ($action === 'toggle_tl_status') {
+            if (!$canManageMasterStatus) {
+                throw new RuntimeException('Only Admin and Super Admin can change TL status.');
+            }
+            $tlId = (int)($_POST['tl_id'] ?? 0);
+            $newStatus = (int)($_POST['is_active'] ?? -1);
+            if (!$tlId || !in_array($newStatus, [0, 1], true)) {
+                throw new RuntimeException('Invalid TL status request.');
+            }
+            $pdo->prepare("UPDATE tl_master SET is_active=? WHERE id=?")->execute([$newStatus, $tlId]);
+            $msg = 'TL status updated to ' . ($newStatus ? 'Active' : 'Inactive') . '.';
+            $kind = 'success';
+
+        } elseif ($action === 'toggle_process_status') {
+            if (!$canManageMasterStatus) {
+                throw new RuntimeException('Only Admin and Super Admin can change Process status.');
+            }
+            $processId = (int)($_POST['process_id'] ?? 0);
+            $newStatus = (int)($_POST['is_active'] ?? -1);
+            if (!$processId || !in_array($newStatus, [0, 1], true)) {
+                throw new RuntimeException('Invalid Process status request.');
+            }
+            $pdo->prepare("UPDATE process_master SET is_active=? WHERE id=?")->execute([$newStatus, $processId]);
+            $msg = 'Process status updated to ' . ($newStatus ? 'Active' : 'Inactive') . '.';
+            $kind = 'success';
+
         } elseif ($action === 'delete_tl') {
+            if (!$canManageMasterStatus) throw new RuntimeException('Only Admin and Super Admin can delete TL records.');
             $tlId = (int)($_POST['tl_id'] ?? 0);
             if (!$tlId) {
                 throw new RuntimeException('Invalid TL selected.');
@@ -168,6 +197,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $kind = 'success';
 
         } elseif ($action === 'delete_process') {
+            if (!$canManageMasterStatus) throw new RuntimeException('Only Admin and Super Admin can delete Process records.');
             $processId = (int)($_POST['process_id'] ?? 0);
             if (!$processId) {
                 throw new RuntimeException('Invalid Process selected.');
@@ -299,7 +329,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 $processes = $pdo->query("SELECT id,process_name,process_code,is_active FROM process_master ORDER BY process_name")->fetchAll(PDO::FETCH_ASSOC);
 $managers = loadActiveReportingManagers($pdo);
 $tls = $pdo->query("
-    SELECT t.id,t.tl_name,t.manager_id,u.name AS manager_name
+    SELECT t.id,t.tl_name,t.manager_id,t.is_active,u.name AS manager_name
     FROM tl_master t
     LEFT JOIN users u ON u.id=t.manager_id
     ORDER BY u.name,t.tl_name
@@ -510,17 +540,26 @@ layout_header('Master Management');
                                        name="process_code" value="<?= e($p['process_code']) ?>" required>
                             </td>
                             <td class="align-middle text-nowrap">
-                                <?= ((int)$p['is_active'] ? 'Active' : 'Inactive') ?>
+                                <span class="badge <?= (int)$p['is_active'] ? 'bg-success' : 'bg-secondary' ?>"><?= (int)$p['is_active'] ? 'Active' : 'Inactive' ?></span>
                             </td>
-                            <td class="align-middle text-nowrap">
-                                <div class="d-flex gap-1">
+                            <td class="align-middle">
+                                <div class="d-flex flex-wrap gap-1">
                                     <button form="<?= e($editFormId) ?>" class="btn btn-sm btn-outline-primary" type="submit">Save Edit</button>
-                                    <form method="post" onsubmit="return confirm('Delete this Process and its TL mapping? This is allowed only when no employees are assigned to it.');">
-                                        <?= csrf_field() ?>
-                                        <input type="hidden" name="action" value="delete_process">
-                                        <input type="hidden" name="process_id" value="<?= (int)$p['id'] ?>">
-                                        <button class="btn btn-sm btn-outline-danger" type="submit">Delete</button>
-                                    </form>
+                                    <?php if ($canManageMasterStatus): ?>
+                                        <form method="post" class="d-inline" onsubmit="return confirm('Change this Process status?');">
+                                            <?= csrf_field() ?>
+                                            <input type="hidden" name="action" value="toggle_process_status">
+                                            <input type="hidden" name="process_id" value="<?= (int)$p['id'] ?>">
+                                            <input type="hidden" name="is_active" value="<?= (int)$p['is_active'] ? 0 : 1 ?>">
+                                            <button class="btn btn-sm <?= (int)$p['is_active'] ? 'btn-outline-warning' : 'btn-outline-success' ?>" type="submit"><?= (int)$p['is_active'] ? 'Set Inactive' : 'Set Active' ?></button>
+                                        </form>
+                                        <form method="post" class="d-inline" onsubmit="return confirm('Delete this Process and its TL mapping? This is allowed only when no employees are assigned to it.');">
+                                            <?= csrf_field() ?>
+                                            <input type="hidden" name="action" value="delete_process">
+                                            <input type="hidden" name="process_id" value="<?= (int)$p['id'] ?>">
+                                            <button class="btn btn-sm btn-outline-danger" type="submit">Delete</button>
+                                        </form>
+                                    <?php endif; ?>
                                 </div>
                             </td>
                         </tr>
@@ -545,7 +584,7 @@ layout_header('Master Management');
                 <div class="table-responsive master-table mt-3">
             <div class="table-responsive master-table">
                 <table class="table table-sm table-hover align-middle">
-                    <thead><tr><th>TL Name</th><th>Reporting Manager</th><th style="min-width:300px">Action</th></tr></thead>
+                    <thead><tr><th>TL Name</th><th>Reporting Manager</th><th>Status</th><th style="min-width:300px">Action</th></tr></thead>
                     <tbody>
                     <?php foreach ($tls as $t): ?>
                         <?php $tlEditFormId = 'edit-tl-' . (int)$t['id']; ?>
@@ -572,20 +611,32 @@ layout_header('Master Management');
                                 </select>
                             </td>
                             <td class="text-nowrap">
-                                <div class="d-flex gap-1">
+                                <span class="badge <?= (int)$t['is_active'] ? 'bg-success' : 'bg-secondary' ?>"><?= (int)$t['is_active'] ? 'Active' : 'Inactive' ?></span>
+                            </td>
+                            <td>
+                                <div class="d-flex flex-wrap gap-1">
                                     <button form="<?= e($tlEditFormId) ?>" class="btn btn-sm btn-outline-primary" type="submit">Save Edit</button>
-                                    <form method="post" onsubmit="return confirm('Delete this TL? Deletion is blocked if processes or employees are assigned.');">
-                                        <?= csrf_field() ?>
-                                        <input type="hidden" name="action" value="delete_tl">
-                                        <input type="hidden" name="tl_id" value="<?= (int)$t['id'] ?>">
-                                        <button class="btn btn-sm btn-outline-danger" type="submit">Delete</button>
-                                    </form>
+                                    <?php if ($canManageMasterStatus): ?>
+                                        <form method="post" class="d-inline" onsubmit="return confirm('Change this TL status?');">
+                                            <?= csrf_field() ?>
+                                            <input type="hidden" name="action" value="toggle_tl_status">
+                                            <input type="hidden" name="tl_id" value="<?= (int)$t['id'] ?>">
+                                            <input type="hidden" name="is_active" value="<?= (int)$t['is_active'] ? 0 : 1 ?>">
+                                            <button class="btn btn-sm <?= (int)$t['is_active'] ? 'btn-outline-warning' : 'btn-outline-success' ?>" type="submit"><?= (int)$t['is_active'] ? 'Set Inactive' : 'Set Active' ?></button>
+                                        </form>
+                                        <form method="post" class="d-inline" onsubmit="return confirm('Delete this TL? Deletion is blocked if processes or employees are assigned.');">
+                                            <?= csrf_field() ?>
+                                            <input type="hidden" name="action" value="delete_tl">
+                                            <input type="hidden" name="tl_id" value="<?= (int)$t['id'] ?>">
+                                            <button class="btn btn-sm btn-outline-danger" type="submit">Delete</button>
+                                        </form>
+                                    <?php endif; ?>
                                 </div>
                             </td>
                         </tr>
                     <?php endforeach; ?>
                     <?php if (!$tls): ?>
-                        <tr><td colspan="3" class="text-center text-muted">No TL records found.</td></tr>
+                        <tr><td colspan="4" class="text-center text-muted">No TL records found.</td></tr>
                     <?php endif; ?>
                     </tbody>
                 </table>

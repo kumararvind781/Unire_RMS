@@ -76,7 +76,8 @@ $managerSql = "
         COUNT(CASE WHEN u.role='manager'
             AND e.status='Working'
             AND COALESCE(e.billing_type,'Billable')='Billable'
-            AND COALESCE(e.exit_case,'Active')='Active' THEN e.id END) AS billable,
+            AND COALESCE(e.exit_case,'Active')='Active'
+            AND COALESCE(e.account_status,'Working')<>'Left' THEN e.id END) AS billable,
         COUNT(CASE WHEN e.id IS NOT NULL
             AND e.status NOT IN ('Left','Resigned','Absconding','Long Leave','Asked to Leave','Terminated')
             AND (
@@ -89,14 +90,19 @@ $managerSql = "
         COUNT(CASE WHEN e.id IS NOT NULL AND COALESCE(e.billing_type,'')='Management Resource'
             AND e.status NOT IN ('Left','Resigned','Absconding','Long Leave','Asked to Leave','Terminated') AND COALESCE(e.exit_case,'Active')='Active'
             AND (u.role='training_manager' OR e.status<>'Training') THEN e.id END) AS management_resource,
-        COUNT(CASE WHEN u.role='manager' AND e.status='Bench'
-            AND COALESCE(e.exit_case,'Active')='Active' THEN e.id END) AS actual_bench,
-        COALESCE(bt.bench_target,0) AS bench_target
+        COUNT(CASE WHEN u.role='manager' AND e.id IS NOT NULL
+            AND e.status NOT IN ('Left','Resigned','Absconding','Long Leave','Asked to Leave','Terminated')
+            AND (COALESCE(e.exit_case,'Active')='Active'
+                 OR (e.status='Training' AND COALESCE(e.account_status,'Working')='Working'))
+            AND COALESCE(e.account_status,'Working')<>'Left'
+            AND (COALESCE(e.billing_type,'')='Non-Billable' OR e.status IN ('Bench','Training'))
+            THEN e.id END) AS actual_bench,
+        COALESCE(bt.bench_percentage,0) AS bench_percentage
     FROM users u
     LEFT JOIN employees e ON e.manager_id=u.id
     LEFT JOIN manager_bench_targets bt ON bt.manager_id=u.id
     WHERE u.role IN ('manager','training_manager') AND u.is_active=1
-    GROUP BY u.id,u.name,u.role,bt.bench_target
+    GROUP BY u.id,u.name,u.role,bt.bench_percentage
     ORDER BY CASE WHEN u.role='manager' THEN 0 ELSE 1 END,u.name
 ";
 $managerParams = [];
@@ -111,6 +117,17 @@ if (in_array(($user['role'] ?? ''), ['manager','training_manager'], true)) {
 $managerStmt = $pdo->prepare($managerSql);
 $managerStmt->execute($managerParams);
 $managers = $managerStmt->fetchAll(PDO::FETCH_ASSOC);
+
+// Calculate Approved Bench from the current Billable headcount, matching
+// process_management.php. Do not compare against a stale saved bench_target.
+foreach ($managers as &$managerRow) {
+    $managerRow['bench_target'] = (int)round(
+        (int)$managerRow['billable'] * (float)$managerRow['bench_percentage'] / 100,
+        0,
+        PHP_ROUND_HALF_UP
+    );
+}
+unset($managerRow);
 
 $trainingSql = "
     SELECT e.id,e.emp_code,e.name,e.status,e.employee_role,e.process_name,e.tl_name,

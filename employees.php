@@ -43,6 +43,8 @@ $filterManager = (int)($_GET['manager_id'] ?? 0);
 $filterTl = trim((string)($_GET['tl_name'] ?? ''));
 $filterProcess = trim((string)($_GET['process_name'] ?? ''));
 $filterBilling = trim((string)($_GET['billing_type'] ?? ''));
+$filterEligibility = trim((string)($_GET['eligibility'] ?? ''));
+if (!in_array($filterEligibility, ['', 'High', 'Medium', 'Low'], true)) $filterEligibility = '';
 $sort = (string)($_GET['sort'] ?? 'manager_name');
 $dir = strtoupper((string)($_GET['dir'] ?? 'ASC')) === 'DESC' ? 'DESC' : 'ASC';
 $sortMap = ['name'=>'e.name','emp_code'=>'e.emp_code','doj'=>'e.doj','manager_name'=>'u.name','tl_name'=>'e.tl_name','designation'=>'e.designation','department'=>'e.department','process_name'=>'e.process_name','status'=>'e.status','billing_type'=>'e.billing_type'];
@@ -61,6 +63,18 @@ $sql .= " ORDER BY {$sortMap[$sort]} {$dir},e.name ASC";
 $s = $pdo->prepare($sql);
 $s->execute($args);
 $rows = $s->fetchAll(PDO::FETCH_ASSOC);
+
+// Apply Eligibility filter using the same shared movement eligibility rule.
+if ($filterEligibility !== '') {
+    $rows = array_values(array_filter($rows, static function (array $row) use ($filterEligibility): bool {
+        return employee_page_movement_eligibility(
+            $row['doj'] ?? null,
+            $row['last_movement_date'] ?? null,
+            (string)($row['employee_role'] ?? ''),
+            (string)($row['status'] ?? '')
+        ) === $filterEligibility;
+    }));
+}
 
 $eligibilityCounts = ['High' => 0, 'Medium' => 0, 'Low' => 0];
 foreach ($rows as $eligibilityRow) {
@@ -180,17 +194,18 @@ layout_header('All Employees');
 
 <div class="content-card">
     <form class="row g-2 mb-3" method="get">
-        <div class="col-lg-3"><input class="form-control" name="q" placeholder="Search name / EMP code / process / manager / TL" value="<?= e($_GET['q'] ?? '') ?>"></div>
-        <div class="col-lg-2"><select class="form-select" name="manager_id" onchange="this.form.submit()"><option value="">All Managers</option><?php foreach($filterManagers as $fm): ?><option value="<?= (int)$fm['id'] ?>" <?= $filterManager===(int)$fm['id']?'selected':'' ?>><?= e($fm['name']) ?></option><?php endforeach; ?></select></div>
-        <div class="col-lg-2"><select class="form-select" name="tl_name" onchange="this.form.submit()"><option value="">All TLs</option><?php foreach($filterTls as $ft): ?><option value="<?= e($ft) ?>" <?= $filterTl===$ft?'selected':'' ?>><?= e($ft) ?></option><?php endforeach; ?></select></div>
+        <div class="col-lg-3"><input class="form-control" name="q" placeholder="Search" value="<?= e($_GET['q'] ?? '') ?>"></div>
+        <div class="col-lg-2"><select class="form-select" name="manager_id"><option value="">All Managers</option><?php foreach($filterManagers as $fm): ?><option value="<?= (int)$fm['id'] ?>" <?= $filterManager===(int)$fm['id']?'selected':'' ?>><?= e($fm['name']) ?></option><?php endforeach; ?></select></div>
+        <div class="col-lg-2"><select class="form-select" name="tl_name"><option value="">All TLs</option><?php foreach($filterTls as $ft): ?><option value="<?= e($ft) ?>" <?= $filterTl===$ft?'selected':'' ?>><?= e($ft) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-2"><select class="form-select" name="process_name"><option value="">All Processes</option><?php foreach($filterProcesses as $fp): ?><option value="<?= e($fp) ?>" <?= $filterProcess===$fp?'selected':'' ?>><?= e($fp) ?></option><?php endforeach; ?></select></div>
-        <div class="col-lg-1"><select class="form-select" name="status"><option value="">Status</option><?php foreach (($role === 'manager' ? ['Working','Bench','Resigned'] : ($role === 'training_manager' ? ['Training'] : ['Working','Bench','Training','Resigned','Absconding','Long Leave','Left','Asked to Leave','Terminated'])) as $x): ?><option value="<?= e($x) ?>" <?= ($_GET['status'] ?? '') === $x ? 'selected' : '' ?>><?= e($x) ?></option><?php endforeach; ?></select></div>
-        <div class="col-lg-1"><select class="form-select" name="billing_type"><option value="">Billing</option><?php foreach(['Billable','Non-Billable','Management Resource'] as $bt): ?><option value="<?= e($bt) ?>" <?= $filterBilling===$bt?'selected':'' ?>><?= e($bt) ?></option><?php endforeach; ?></select></div>
-        <div class="col-lg-1 d-grid"><button class="btn btn-primary">Filter</button></div>
-        <div class="col-12 text-end"><a class="btn btn-outline-secondary btn-sm" href="employees.php">Clear</a></div>
+        <div class="col-lg-1"><select class="form-select" name="status"><option value="">All Status</option><?php foreach (['Training','Working','Resigned'] as $x): ?><option value="<?= e($x) ?>" <?= ($_GET['status'] ?? '') === $x ? 'selected' : '' ?>><?= e($x) ?></option><?php endforeach; ?></select></div>
+        <div class="col-lg-1"><select class="form-select" name="billing_type"><option value="">All Billing</option><?php foreach(['Billable','Non-Billable','Management Resource'] as $bt): ?><option value="<?= e($bt) ?>" <?= $filterBilling===$bt?'selected':'' ?>><?= e($bt) ?></option><?php endforeach; ?></select></div>
+        <div class="col-lg-1"><select class="form-select" name="eligibility"><option value="">Eligibility</option><?php foreach(['High','Medium','Low'] as $level): ?><option value="<?= e($level) ?>" <?= $filterEligibility===$level?'selected':'' ?>><?= e($level) ?></option><?php endforeach; ?></select></div>
+        <div class="col-12 d-flex justify-content-end gap-2">
+            <button class="btn btn-primary" type="submit">Search</button>
+            <a class="btn btn-outline-secondary" href="employees.php">Clear</a>
+        </div>
     </form>
-    <?php if (!empty($_GET['manager_id'])): ?>
-        <div class="mb-2"><a href="employees.php">&larr; Show all managers</a></div><?php endif; ?>
     <div class="table-responsive">
         <table class="table table-sm table-hover align-middle table-sortable">
             <thead>
