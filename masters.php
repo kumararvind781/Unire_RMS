@@ -8,6 +8,29 @@ $user = current_user();
 $canManageMasterStatus = in_array(($user['role'] ?? ''), ['admin', 'super_admin'], true);
 $selectedManager = (int)($_POST['manager_id'] ?? 0);
 
+// Central dropdown masters used by the New Employee form.
+$pdo->exec("CREATE TABLE IF NOT EXISTS designation_master (
+    id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    designation_name VARCHAR(150) NOT NULL,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_designation_name (designation_name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+$pdo->exec("CREATE TABLE IF NOT EXISTS department_master (
+    id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    department_name VARCHAR(150) NOT NULL,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_department_name (department_name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+$pdo->exec("CREATE TABLE IF NOT EXISTS employee_role_master (
+    id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    role_name VARCHAR(150) NOT NULL,
+    is_active TINYINT(1) NOT NULL DEFAULT 1,
+    created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_employee_role_name (role_name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
 function loadActiveReportingManagers(PDO $pdo): array {
     return $pdo->query("SELECT id, name, email, role FROM users WHERE role IN ('manager','training_manager') AND is_active=1 ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
 }
@@ -286,6 +309,74 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $msg = 'Selected TL + Process assignment removed. Other TL assignments are unchanged.';
             $kind = 'success';
 
+        } elseif (in_array($action, ['department', 'employee_role'], true)) {
+            $isDepartment = $action === 'department';
+            $name = trim((string)($_POST[$isDepartment ? 'department_name' : 'employee_role_name'] ?? ''));
+            if ($name === '') throw new RuntimeException(($isDepartment ? 'Department' : 'Employee Role') . ' name is required.');
+            if (mb_strlen($name) > 150) throw new RuntimeException('Name cannot exceed 150 characters.');
+            $table = $isDepartment ? 'department_master' : 'employee_role_master';
+            $column = $isDepartment ? 'department_name' : 'role_name';
+            $check = $pdo->prepare("SELECT id,is_active FROM {$table} WHERE LOWER(TRIM({$column}))=LOWER(TRIM(?)) LIMIT 1");
+            $check->execute([$name]);
+            $existing = $check->fetch(PDO::FETCH_ASSOC);
+            if ($existing) {
+                if ((int)$existing['is_active'] === 1) throw new RuntimeException('This value already exists and is active.');
+                $pdo->prepare("UPDATE {$table} SET is_active=1 WHERE id=?")->execute([(int)$existing['id']]);
+                $msg = 'Existing value reactivated successfully.';
+            } else {
+                $pdo->prepare("INSERT INTO {$table}({$column}) VALUES(?)")->execute([$name]);
+                $msg = ($isDepartment ? 'Department' : 'Employee Role') . ' added to Master Management successfully.';
+            }
+            $kind = 'success';
+
+        } elseif (in_array($action, ['toggle_department_status', 'toggle_employee_role_status'], true)) {
+            if (!$canManageMasterStatus) throw new RuntimeException('Only Admin and Super Admin can change this master status.');
+            $isDepartment = $action === 'toggle_department_status';
+            $idField = $isDepartment ? 'department_id' : 'employee_role_id';
+            $table = $isDepartment ? 'department_master' : 'employee_role_master';
+            $masterId = (int)($_POST[$idField] ?? 0);
+            $newStatus = (int)($_POST['is_active'] ?? -1);
+            if (!$masterId || !in_array($newStatus, [0, 1], true)) throw new RuntimeException('Invalid master status request.');
+            $pdo->prepare("UPDATE {$table} SET is_active=? WHERE id=?")->execute([$newStatus, $masterId]);
+            $msg = 'Master status updated to ' . ($newStatus ? 'Active' : 'Inactive') . '.';
+            $kind = 'success';
+
+        } elseif ($action === 'designation') {
+            $designationName = trim((string)($_POST['designation_name'] ?? ''));
+            if ($designationName === '') {
+                throw new RuntimeException('Designation name is required.');
+            }
+            if (mb_strlen($designationName) > 150) {
+                throw new RuntimeException('Designation name cannot exceed 150 characters.');
+            }
+            $check = $pdo->prepare("SELECT id,is_active FROM designation_master WHERE LOWER(TRIM(designation_name))=LOWER(TRIM(?)) LIMIT 1");
+            $check->execute([$designationName]);
+            $existingDesignation = $check->fetch(PDO::FETCH_ASSOC);
+            if ($existingDesignation) {
+                if ((int)$existingDesignation['is_active'] === 1) {
+                    throw new RuntimeException('This designation already exists and is active.');
+                }
+                $pdo->prepare("UPDATE designation_master SET is_active=1 WHERE id=?")->execute([(int)$existingDesignation['id']]);
+                $msg = 'Existing designation reactivated successfully.';
+            } else {
+                $pdo->prepare("INSERT INTO designation_master(designation_name) VALUES(?)")->execute([$designationName]);
+                $msg = 'Designation added to Master Management successfully.';
+            }
+            $kind = 'success';
+
+        } elseif ($action === 'toggle_designation_status') {
+            if (!$canManageMasterStatus) {
+                throw new RuntimeException('Only Admin and Super Admin can change Designation status.');
+            }
+            $designationId = (int)($_POST['designation_id'] ?? 0);
+            $newStatus = (int)($_POST['is_active'] ?? -1);
+            if (!$designationId || !in_array($newStatus, [0, 1], true)) {
+                throw new RuntimeException('Invalid designation status request.');
+            }
+            $pdo->prepare("UPDATE designation_master SET is_active=? WHERE id=?")->execute([$newStatus, $designationId]);
+            $msg = 'Designation status updated to ' . ($newStatus ? 'Active' : 'Inactive') . '.';
+            $kind = 'success';
+
         } elseif ($action === 'floor') {
             $floorCode = strtoupper(trim($_POST['floor_code'] ?? ''));
             $blocksInput = strtoupper(trim($_POST['blocks'] ?? ''));
@@ -327,6 +418,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 $processes = $pdo->query("SELECT id,process_name,process_code,is_active FROM process_master ORDER BY process_name")->fetchAll(PDO::FETCH_ASSOC);
+$designations = $pdo->query("SELECT id,designation_name,is_active FROM designation_master ORDER BY designation_name")->fetchAll(PDO::FETCH_ASSOC);
+$departments = $pdo->query("SELECT id,department_name,is_active FROM department_master ORDER BY department_name")->fetchAll(PDO::FETCH_ASSOC);
+$employeeRoles = $pdo->query("SELECT id,role_name,is_active FROM employee_role_master ORDER BY role_name")->fetchAll(PDO::FETCH_ASSOC);
 $managers = loadActiveReportingManagers($pdo);
 $tls = $pdo->query("
     SELECT t.id,t.tl_name,t.manager_id,t.is_active,u.name AS manager_name
@@ -642,6 +736,72 @@ layout_header('Master Management');
                 </table>
                 </div>
             </details>
+        </div>
+    </div>
+
+    <div class="col-12">
+        <div class="row g-3">
+            <?php
+            $dropdownMasters = [
+                ['title' => 'Designation Master', 'description' => 'Designations available in the New Employee form.', 'items' => $designations, 'name_key' => 'designation_name', 'id_key' => 'id', 'add_action' => 'designation', 'input_name' => 'designation_name', 'input_label' => 'New Designation', 'placeholder' => 'e.g. Lead Trainer', 'toggle_action' => 'toggle_designation_status', 'id_field' => 'designation_id', 'empty' => 'No designations found.'],
+                ['title' => 'Department Master', 'description' => 'Departments available in the New Employee form.', 'items' => $departments, 'name_key' => 'department_name', 'id_key' => 'id', 'add_action' => 'department', 'input_name' => 'department_name', 'input_label' => 'New Department', 'placeholder' => 'e.g. Travel Operations', 'toggle_action' => 'toggle_department_status', 'id_field' => 'department_id', 'empty' => 'No departments found.'],
+                ['title' => 'Employee Role Master', 'description' => 'Employee roles available in the New Employee form.', 'items' => $employeeRoles, 'name_key' => 'role_name', 'id_key' => 'id', 'add_action' => 'employee_role', 'input_name' => 'employee_role_name', 'input_label' => 'New Employee Role', 'placeholder' => 'e.g. Maker', 'toggle_action' => 'toggle_employee_role_status', 'id_field' => 'employee_role_id', 'empty' => 'No employee roles found.'],
+            ];
+            ?>
+            <?php foreach ($dropdownMasters as $master): ?>
+                <div class="col-xl-4 col-md-6">
+                    <div class="content-card h-100">
+                        <details>
+                            <summary class="d-flex justify-content-between align-items-start gap-2"
+                                     style="cursor:pointer;list-style:none;">
+                                <span>
+                                    <strong class="section-heading d-block mb-1"><?= e($master['title']) ?></strong>
+                                    <small class="text-muted"><?= e($master['description']) ?></small>
+                                </span>
+                                <span class="badge bg-info text-dark text-nowrap">
+                                    <?= count(array_filter($master['items'], static fn($item) => (int)$item['is_active'] === 1)) ?> Active
+                                </span>
+                            </summary>
+                            <div class="mt-3">
+                                <form method="post" class="mb-3">
+                                    <?= csrf_field() ?>
+                                    <input type="hidden" name="action" value="<?= e($master['add_action']) ?>">
+                                    <label class="form-label"><?= e($master['input_label']) ?></label>
+                                    <div class="input-group">
+                                        <input class="form-control" name="<?= e($master['input_name']) ?>" maxlength="150" placeholder="<?= e($master['placeholder']) ?>" required>
+                                        <button class="btn btn-primary" type="submit">Add</button>
+                                    </div>
+                                </form>
+                                <div class="table-responsive master-table">
+                                    <table class="table table-sm table-hover align-middle mb-0">
+                                        <thead><tr><th>Name</th><th>Status</th><th>Action</th></tr></thead>
+                                        <tbody>
+                                        <?php foreach ($master['items'] as $item): ?>
+                                            <tr>
+                                                <td><?= e($item[$master['name_key']]) ?></td>
+                                                <td><span class="badge <?= (int)$item['is_active'] ? 'bg-success' : 'bg-secondary' ?>"><?= (int)$item['is_active'] ? 'Active' : 'Inactive' ?></span></td>
+                                                <td>
+                                                    <?php if ($canManageMasterStatus): ?>
+                                                        <form method="post" class="d-inline" onsubmit="return confirm('Change this master value status?');">
+                                                            <?= csrf_field() ?>
+                                                            <input type="hidden" name="action" value="<?= e($master['toggle_action']) ?>">
+                                                            <input type="hidden" name="<?= e($master['id_field']) ?>" value="<?= (int)$item[$master['id_key']] ?>">
+                                                            <input type="hidden" name="is_active" value="<?= (int)$item['is_active'] ? 0 : 1 ?>">
+                                                            <button class="btn btn-sm <?= (int)$item['is_active'] ? 'btn-outline-warning' : 'btn-outline-success' ?>" type="submit"><?= (int)$item['is_active'] ? 'Inactive' : 'Activate' ?></button>
+                                                        </form>
+                                                    <?php else: ?><span class="text-muted small">Admin only</span><?php endif; ?>
+                                                </td>
+                                            </tr>
+                                        <?php endforeach; ?>
+                                        <?php if (!$master['items']): ?><tr><td colspan="3" class="text-center text-muted"><?= e($master['empty']) ?></td></tr><?php endif; ?>
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </details>
+                    </div>
+                </div>
+            <?php endforeach; ?>
         </div>
     </div>
 

@@ -35,9 +35,6 @@ if ($currentRole === 'manager') {
 } else {
     $statuses = ['Working', 'Bench', 'Training', 'Resigned'];
 }
-$designations = ['PA', 'Sr PA', 'QA', 'Sr QA'];
-$departments = ['Accounting', 'Travel Contracting', 'Travel Operations', 'Travel Reservation'];
-$employeeRoles = ['Maker', 'Checker', 'Trainee'];
 $days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
 $pdo->exec("
@@ -336,20 +333,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         'working_days' => 'Working Days'
     ];
 
-    // Save newly added Department option for future use.
-    if (!empty($data['department'])) {
-        $saveDepartment = $pdo->prepare("INSERT IGNORE INTO department_master(department_name) VALUES(?)");
-        $saveDepartment->execute([$data['department']]);
-    }
-
-    // Save newly added Designation and Employee Role options for future use.
+    // Designations are managed centrally from Master Management.
+    // Employee form can select an active designation but cannot create master values.
     if (!empty($data['designation'])) {
-        $saveDesignation = $pdo->prepare("INSERT IGNORE INTO designation_master(designation_name) VALUES(?)");
-        $saveDesignation->execute([$data['designation']]);
+        $validDesignation = $pdo->prepare("SELECT 1 FROM designation_master WHERE designation_name=? AND is_active=1 LIMIT 1");
+        $validDesignation->execute([$data['designation']]);
+        if (!$validDesignation->fetchColumn()) {
+            throw new RuntimeException('Please select an active Designation from Master Management.');
+        }
     }
-    if (!empty($data['employee_role'])) {
-        $saveEmployeeRole = $pdo->prepare("INSERT IGNORE INTO employee_role_master(role_name) VALUES(?)");
-        $saveEmployeeRole->execute([$data['employee_role']]);
+    // Department and Employee Role are centrally managed in Master Management.
+    foreach ([
+        ['table' => 'department_master', 'column' => 'department_name', 'value' => $data['department'], 'label' => 'Department'],
+        ['table' => 'employee_role_master', 'column' => 'role_name', 'value' => $data['employee_role'], 'label' => 'Employee Role'],
+    ] as $masterCheck) {
+        $checkMaster = $pdo->prepare("SELECT 1 FROM {$masterCheck['table']} WHERE {$masterCheck['column']}=? AND is_active=1 LIMIT 1");
+        $checkMaster->execute([$masterCheck['value']]);
+        if (!$checkMaster->fetchColumn()) {
+            throw new RuntimeException('Please select an active ' . $masterCheck['label'] . ' from Master Management.');
+        }
     }
 
     // Save newly selected / added tags into the master lists for future use.
@@ -686,10 +688,6 @@ layout_header($layoutTitle);
                 <div class="multi-master-panel" id="designationPanel" hidden>
                     <input type="search" class="form-control form-control-sm mb-2" id="designationSearch" placeholder="Search designation...">
                     <div id="designationOptions"></div>
-                    <div class="multi-master-add">
-                        <input type="text" class="form-control form-control-sm" id="designationNew" placeholder="Add new designation">
-                        <button type="button" class="btn btn-sm btn-outline-primary" id="designationAdd">+ Add</button>
-                    </div>
                 </div>
             </div>
             <input type="hidden" name="designation" id="designationValue" value="<?= e($row['designation'] ?? '') ?>" required>
@@ -701,10 +699,6 @@ layout_header($layoutTitle);
                 <div class="multi-master-panel" id="departmentPanel" hidden>
                     <input type="search" class="form-control form-control-sm mb-2" id="departmentSearch" placeholder="Search department...">
                     <div id="departmentOptions"></div>
-                    <div class="multi-master-add">
-                        <input type="text" class="form-control form-control-sm" id="departmentNew" placeholder="Add new department">
-                        <button type="button" class="btn btn-sm btn-outline-primary" id="departmentAdd">+ Add</button>
-                    </div>
                 </div>
             </div>
             <input type="hidden" name="department" id="departmentValue" value="<?= e($row['department'] ?? '') ?>" required>
@@ -716,10 +710,6 @@ layout_header($layoutTitle);
                 <div class="multi-master-panel" id="employeeRolePanel" hidden>
                     <input type="search" class="form-control form-control-sm mb-2" id="employeeRoleSearch" placeholder="Search employee role...">
                     <div id="employeeRoleOptions"></div>
-                    <div class="multi-master-add">
-                        <input type="text" class="form-control form-control-sm" id="employeeRoleNew" placeholder="Add new employee role">
-                        <button type="button" class="btn btn-sm btn-outline-primary" id="employeeRoleAdd">+ Add</button>
-                    </div>
                 </div>
             </div>
             <input type="hidden" name="employee_role" id="employeeRoleValue" value="<?= e($row['employee_role'] ?? '') ?>" required>
@@ -1037,6 +1027,12 @@ layout_header($layoutTitle);
 .multi-master-add{display:flex;gap:7px;border-top:1px solid #eaecf0;padding-top:9px;margin-top:8px}
 .multi-master-add input{min-width:0}
 .multi-master-empty{font-size:13px;color:#667085;padding:7px 3px}
+/* Red asterisk for every field marked mandatory in the employee form. */
+.form-label.required::after{
+    content:" *";
+    color:#dc3545;
+    font-weight:700;
+}
 </style>
 <script>
 (function () {
@@ -1134,8 +1130,8 @@ layout_header($layoutTitle);
         const search=document.getElementById(config.search);
         const wrap=document.getElementById(config.options);
         const hidden=document.getElementById(config.hidden);
-        const newInput=document.getElementById(config.newInput);
-        const addButton=document.getElementById(config.addButton);
+        const newInput=config.newInput ? document.getElementById(config.newInput) : null;
+        const addButton=config.addButton ? document.getElementById(config.addButton) : null;
         if (!panel || !toggle || !search || !wrap || !hidden) return;
 
         let options=[...new Set(config.optionsList || [])].sort((a,b)=>a.localeCompare(b));
@@ -1153,7 +1149,7 @@ layout_header($layoutTitle);
             if (!visible.length) {
                 const empty=document.createElement('div');
                 empty.className='multi-master-empty';
-                empty.textContent='No matching option. Use + Add to create it.';
+                empty.textContent=config.emptyText || 'No matching option found. Please contact an administrator to add it in Master Management.';
                 wrap.appendChild(empty);
             }
             visible.forEach(value=>{
@@ -1189,10 +1185,12 @@ layout_header($layoutTitle);
             if (!panel.hidden) search.focus();
         });
         search.addEventListener('input',render);
-        addButton.addEventListener('click',addNew);
-        newInput.addEventListener('keydown',event=>{
-            if (event.key==='Enter') { event.preventDefault(); addNew(); }
-        });
+        if (addButton && newInput) {
+            addButton.addEventListener('click',addNew);
+            newInput.addEventListener('keydown',event=>{
+                if (event.key==='Enter') { event.preventDefault(); addNew(); }
+            });
+        }
         document.addEventListener('click',event=>{
             if (!panel.parentElement.contains(event.target)) panel.hidden=true;
         });
@@ -1201,23 +1199,24 @@ layout_header($layoutTitle);
 
     setupSingleMasterDropdown({
         panel:'departmentPanel',toggle:'departmentToggle',search:'departmentSearch',
-        options:'departmentOptions',hidden:'departmentValue',newInput:'departmentNew',
-        addButton:'departmentAdd',radioName:'departmentChoice',
+        options:'departmentOptions',hidden:'departmentValue',
+        radioName:'departmentChoice',
         optionsList:<?= json_encode($departments, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>,
         placeholder:'Select Department'
     });
 
     setupSingleMasterDropdown({
         panel:'designationPanel',toggle:'designationToggle',search:'designationSearch',
-        options:'designationOptions',hidden:'designationValue',newInput:'designationNew',
-        addButton:'designationAdd',radioName:'designationChoice',
+        options:'designationOptions',hidden:'designationValue',
+        radioName:'designationChoice',
         optionsList:<?= json_encode($designations, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>,
-        placeholder:'Select Designation'
+        placeholder:'Select Designation',
+        emptyText:'No designation found. Ask Admin/HR to add it in Master Management.'
     });
     setupSingleMasterDropdown({
         panel:'employeeRolePanel',toggle:'employeeRoleToggle',search:'employeeRoleSearch',
-        options:'employeeRoleOptions',hidden:'employeeRoleValue',newInput:'employeeRoleNew',
-        addButton:'employeeRoleAdd',radioName:'employeeRoleChoice',
+        options:'employeeRoleOptions',hidden:'employeeRoleValue',
+        radioName:'employeeRoleChoice',
         optionsList:<?= json_encode($employeeRoles, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) ?>,
         placeholder:'Select Employee Role'
     });

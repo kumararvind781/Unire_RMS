@@ -24,6 +24,9 @@ $messageType = 'info';
 
 $summary = [];
 
+// One-time credentials for Manager accounts created during this upload; never stored in plaintext.
+$createdManagerAccounts = [];
+
 
 
 
@@ -174,6 +177,13 @@ $pdo->exec("UPDATE designation_master SET is_active=0 WHERE designation_name IN 
 
 $pdo->exec("UPDATE employee_role_master SET is_active=0 WHERE role_name='Trainee'");
 
+// Use the active database masters shared with the New Employee form and Master Management.
+// This keeps newly added designations and employee roles valid in Bulk Upload automatically.
+$designations = $pdo->query("SELECT designation_name FROM designation_master WHERE is_active=1 ORDER BY designation_name")->fetchAll(PDO::FETCH_COLUMN);
+$employeeRoles = $pdo->query("SELECT role_name FROM employee_role_master WHERE is_active=1 ORDER BY role_name")->fetchAll(PDO::FETCH_COLUMN);
+$designationSet = array_fill_keys(array_map(static fn($value) => strtolower(trim((string)$value)), $designations), true);
+$employeeRoleSet = array_fill_keys(array_map(static fn($value) => strtolower(trim((string)$value)), $employeeRoles), true);
+
 
 
 $defaultDestinations = ['UAE','OMAN','Turkey','Maldives','Mauritius','Sri Lanka','Seychelles','Carribean','India','South Africa','Thailand','Jordan'];
@@ -315,6 +325,104 @@ function normalize_csv_tags(?string $value): ?string
 
 
 
+
+// Read-only server-side validation used by the upload preview. No master or employee rows are inserted/updated here.
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['ajax_validate'])) {
+    verify_csrf();
+    header('Content-Type: application/json; charset=utf-8');
+    try {
+        if (!isset($_FILES['file']) || $_FILES['file']['error'] !== UPLOAD_ERR_OK) {
+            throw new RuntimeException('Please choose a valid CSV file.');
+        }
+        if (strtolower(pathinfo($_FILES['file']['name'], PATHINFO_EXTENSION)) !== 'csv') {
+            throw new RuntimeException('CSV only. Save your Excel workbook as CSV UTF-8.');
+        }
+        $vf = fopen($_FILES['file']['tmp_name'], 'rb');
+        if (!$vf) throw new RuntimeException('Unable to read uploaded CSV.');
+        $vh = fgetcsv($vf);
+        if (!$vh || count($vh) < 2) throw new RuntimeException('CSV header is missing or invalid.');
+        $vi = [];
+        foreach ($vh as $n => $heading) { $k = normalize_csv_header((string)$heading); if ($k !== '') $vi[$k] = $n; }
+        $required = ['emp_code','name','doj','manager_name','manager_email','designation','department','employee_role','process_name','process_code','status','floor_code','block_code','shift_time','working_days'];
+        $missing = array_values(array_diff($required, array_keys($vi)));
+        if ($missing) throw new RuntimeException('Missing required CSV headers: ' . implode(', ', $missing));
+
+        $mgrQ = $pdo->prepare("SELECT id,name,email,role,is_active FROM users WHERE LOWER(email)=LOWER(?) LIMIT 1");
+        $tlQ = $pdo->prepare("SELECT id,manager_id,is_active FROM tl_master WHERE LOWER(TRIM(tl_name))=LOWER(TRIM(?)) ORDER BY id LIMIT 1");
+        $floorQ = $pdo->prepare("SELECT id FROM floor_master WHERE UPPER(floor_code)=UPPER(?) AND is_active=1 LIMIT 1");
+        $blockQ = $pdo->prepare("SELECT id FROM floor_blocks WHERE floor_id=? AND UPPER(block_code)=UPPER(?) AND is_active=1 LIMIT 1");
+        $procQ = $pdo->prepare("SELECT process_name,process_code,is_active FROM process_master WHERE LOWER(TRIM(process_name))=LOWER(TRIM(?)) OR LOWER(TRIM(process_code))=LOWER(TRIM(?))");
+        $deptSet = array_fill_keys($departments, true);
+        $daySet = array_fill_keys($days, true);
+        $seen = []; $seenManagers = []; $seenTlOwners = []; $results = []; $line = 1; $ready = 0; $failed = 0;
+        while (($r = fgetcsv($vf)) !== false) {
+            $line++;
+            if (count($r) === 1 && trim((string)$r[0]) === '') continue;
+            $v = []; foreach ($vi as $k=>$ix) $v[$k] = trim((string)($r[$ix] ?? ''));
+            $err = []; $code = $v['emp_code'] ?? ''; $name = $v['name'] ?? '';
+            foreach ($required as $k) if (($v[$k] ?? '') === '') $err[] = ucfirst(str_replace('_',' ',$k)) . ' is required.';
+            if ($code !== '') { $ck=strtolower($code); if(isset($seen[$ck])) $err[]='Duplicate EMP Code in this CSV (also line '.$seen[$ck].').'; else $seen[$ck]=$line; }
+            if (($v['manager_email'] ?? '') !== '' && !filter_var($v['manager_email'], FILTER_VALIDATE_EMAIL)) $err[]='Manager Email format is invalid.';
+            $managerEmailKey = strtolower(trim($v['manager_email'] ?? ''));
+            $managerNameValue = trim($v['manager_name'] ?? '');
+            if ($managerEmailKey !== '' && filter_var($managerEmailKey, FILTER_VALIDATE_EMAIL)) {
+                if (isset($seenManagers[$managerEmailKey]) && strcasecmp($seenManagers[$managerEmailKey], $managerNameValue) !== 0) {
+                    $err[] = 'The same Manager Email is used with different Manager Names in this CSV.';
+                } else {
+                    $seenManagers[$managerEmailKey] = $managerNameValue;
+                }
+                $mgrQ->execute([$managerEmailKey]); $m=$mgrQ->fetch(PDO::FETCH_ASSOC);
+                if (!$m) {
+                    // Missing valid manager account will be created once during confirmed upload.
+                    $managerWillBeCreated = true;
+                } else {
+                    if (!in_array(strtolower(trim((string)$m['role'])), ['manager','training_manager'], true)) $err[]="Email '{$managerEmailKey}' exists, but role '{$m['role']}' is not Manager or Training Manager.";
+                    if ((int)$m['is_active'] !== 1) $err[]='Manager account is inactive.';
+                    if (strcasecmp(trim((string)$m['name']), $managerNameValue) !== 0) $err[]='Manager Name does not match this email account.';
+                }
+            }
+            $doj = csv_date_to_sql($v['doj'] ?? ''); if (!$doj && ($v['doj'] ?? '') !== '') $err[]='Invalid DOJ. Use YYYY-MM-DD or DD-MM-YYYY.';
+            if (($v['designation'] ?? '') !== '' && !isset($designationSet[strtolower(trim($v['designation']))])) $err[]='Designation is not in the active Employee Form Designation Master list.';
+            if (($v['department'] ?? '') !== '' && !isset($deptSet[$v['department']])) $err[]='Invalid Department. Select an active Department Master value.';
+            if (($v['employee_role'] ?? '') !== '' && !isset($employeeRoleSet[strtolower(trim($v['employee_role']))])) $err[]='Employee Role is not in the active Employee Form Role Master list.';
+            if (($v['status'] ?? '') !== '' && !in_array($v['status'], $statuses, true)) $err[]='Invalid Status. Allowed: Working, Bench, Training, Resigned.';
+            if (($v['manager_email'] ?? '') !== '' && filter_var($v['manager_email'], FILTER_VALIDATE_EMAIL)) {
+                $mgrQ->execute([$v['manager_email']]); $m2=$mgrQ->fetch(PDO::FETCH_ASSOC);
+                if ($m2 && strtolower(trim((string)$m2['role']))==='training_manager' && !in_array($v['status'] ?? '', ['Working','Resigned','Training'], true)) $err[]='Training Manager employees can be Working, Resigned or Training only.';
+                if ((!$m2 || strtolower(trim((string)$m2['role']))!=='training_manager') && ($v['status'] ?? '')==='Training') $err[]='Training status can only be assigned under a Training Manager. New Manager accounts are created with the Manager role.';
+                if (trim($v['tl_name'] ?? '') !== '') {
+                    $tlNameKey = strtolower(trim($v['tl_name']));
+                    if (isset($seenTlOwners[$tlNameKey]) && $seenTlOwners[$tlNameKey] !== $managerEmailKey) {
+                        $err[] = "TL '{$v['tl_name']}' is assigned to more than one Manager in this CSV.";
+                    } else {
+                        $seenTlOwners[$tlNameKey] = $managerEmailKey;
+                    }
+                    $tlQ->execute([$v['tl_name']]); $tl=$tlQ->fetch(PDO::FETCH_ASSOC);
+                    if ($tl && (int)$tl['is_active'] !== 1) $err[]="TL '{$v['tl_name']}' already exists but is inactive. Activate it in TL Master; upload will not create a duplicate.";
+                    elseif ($tl && $m2 && (int)$tl['manager_id'] !== (int)$m2['id']) $err[]="TL '{$v['tl_name']}' belongs to another Manager.";
+                    elseif ($tl && !$m2) $err[]="TL '{$v['tl_name']}' already exists under another Manager; it cannot be reassigned.";
+                }
+            }
+            $floorId=0;
+            if (($v['floor_code'] ?? '') !== '') { $floorQ->execute([$v['floor_code']]); $floorId=(int)($floorQ->fetchColumn() ?: 0); if(!$floorId) $err[]="Active Floor Code '{$v['floor_code']}' not found."; }
+            if ($floorId && ($v['block_code'] ?? '') !== '') { $blockQ->execute([$floorId,$v['block_code']]); if(!$blockQ->fetchColumn()) $err[]="Block '{$v['block_code']}' does not belong to Floor '{$v['floor_code']}'."; }
+            if (($v['process_name'] ?? '') !== '' && ($v['process_code'] ?? '') !== '') {
+                $procQ->execute([$v['process_name'],$v['process_code']]); $matches=$procQ->fetchAll(PDO::FETCH_ASSOC);
+                foreach($matches as $pm) if (strcasecmp(trim($pm['process_name']),$v['process_name'])!==0 || strcasecmp(trim($pm['process_code']),$v['process_code'])!==0) { $err[]="Process Master mismatch: '{$v['process_name']}' [{$v['process_code']}] conflicts with '{$pm['process_name']}' [{$pm['process_code']}]."; break; } elseif ((int)$pm['is_active']!==1) { $err[]='Matching Process Master record is inactive.'; break; }
+            }
+            $st=trim($v['shift_time'] ?? '');
+            if ($st !== '' && (!preg_match('/^(.+?)\s+-\s+(.+)$/',$st,$sm) || strtotime(trim($sm[1]))===false || strtotime(trim($sm[2]))===false || strtotime(trim($sm[2]))<=strtotime(trim($sm[1])))) $err[]='Invalid Shift Time. Use 09:30 AM - 06:30 PM with end later than start.';
+            $wd=preg_split('/[,;|]+/', trim($v['working_days'] ?? ''), -1, PREG_SPLIT_NO_EMPTY) ?: []; $wd=array_values(array_unique(array_map('trim',$wd)));
+            foreach($wd as $d) if(!isset($daySet[$d])) { $err[]="Invalid Working Day '{$d}'. Use full day names."; break; }
+            if(count($wd)!==5 && count($wd)!==6) $err[]='Working Days must contain exactly 5 or 6 days.';
+            $results[]=['line'=>$line,'emp_code'=>$code,'name'=>$name,'manager_email'=>$v['manager_email'] ?? '', 'status'=>$v['status'] ?? '', 'errors'=>$err];
+            if($err) $failed++; else $ready++;
+        }
+        fclose($vf);
+        echo json_encode(['ok'=>true,'rows'=>$results,'ready'=>$ready,'failed'=>$failed,'total'=>count($results)]);
+    } catch (Throwable $e) { if(isset($vf) && is_resource($vf)) fclose($vf); http_response_code(400); echo json_encode(['ok'=>false,'error'=>$e->getMessage()]); }
+    exit;
+}
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
@@ -555,7 +663,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     $tlStmt = $pdo->prepare("SELECT id,tl_name,manager_id FROM tl_master WHERE LOWER(TRIM(tl_name))=LOWER(TRIM(?)) AND manager_id=? AND is_active=1 LIMIT 1");
 
-                    $tlOwnerStmt = $pdo->prepare("SELECT id,tl_name,manager_id FROM tl_master WHERE LOWER(TRIM(tl_name))=LOWER(TRIM(?)) AND is_active=1 ORDER BY id LIMIT 1");
+                    $tlOwnerStmt = $pdo->prepare("SELECT id,tl_name,manager_id,is_active FROM tl_master WHERE LOWER(TRIM(tl_name))=LOWER(TRIM(?)) ORDER BY id LIMIT 1");
 
 
 
@@ -677,6 +785,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 
 
+                        $createdManagerForRow = null;
+
                         try {
 
 
@@ -729,45 +839,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 
 
-                            // Manager account: create as restricted employee with login disabled.
-
-
-
+                            // Reuse an existing Manager/Training Manager. If the email is genuinely new,
+                            // create one active Manager account with a strong one-time temporary password.
+                            // Existing non-manager accounts are never changed or converted.
                             $managerStmt->execute([$managerEmail]);
-
-
-
                             $manager = $managerStmt->fetch(PDO::FETCH_ASSOC);
 
-
-
-                            $newManagerCreated = false;
-                            if ($manager) {
-                                if (!in_array($manager['role'], ['manager', 'training_manager'], true)) {
-                                    throw new RuntimeException("Email '{$managerEmail}' exists, but its role is not Manager or Training Manager.");
+                            if (!$manager) {
+                                $temporaryPassword = 'Unire@' . bin2hex(random_bytes(12));
+                                $pdo->prepare("INSERT INTO users(name,email,password_hash,role,manager_id,can_final_approve,is_active) VALUES(?,?,?,'manager',NULL,0,1)")
+                                    ->execute([$managerName, $managerEmail, password_hash($temporaryPassword, PASSWORD_DEFAULT)]);
+                                $managerId = (int)$pdo->lastInsertId();
+                                $manager = [
+                                    'id' => $managerId,
+                                    'name' => $managerName,
+                                    'email' => $managerEmail,
+                                    'role' => 'manager',
+                                    'is_active' => 1
+                                ];
+                                $createdManagerForRow = [
+                                    'name' => $managerName,
+                                    'email' => $managerEmail,
+                                    'temporary_password' => $temporaryPassword
+                                ];
+                            } else {
+                                $managerRoleForValidation = strtolower(trim((string)$manager['role']));
+                                if (!in_array($managerRoleForValidation, ['manager', 'training_manager'], true)) {
+                                    throw new RuntimeException("Email '{$managerEmail}' already exists with role '{$manager['role']}'. Existing accounts are not modified or converted.");
                                 }
                                 if ((int)$manager['is_active'] !== 1) {
                                     throw new RuntimeException("Manager '{$managerEmail}' is inactive. Activate the account before uploading employees under this Manager.");
                                 }
-                                $managerId = (int)$manager['id'];
-                                if (strcasecmp(trim($manager['name']), $managerName) !== 0) {
+                                if (strcasecmp(trim((string)$manager['name']), $managerName) !== 0) {
                                     throw new RuntimeException("Manager email '{$managerEmail}' already exists with a different name.");
                                 }
-                            } else {
-                                $temporaryPassword = bin2hex(random_bytes(24));
-
-
-
-                                $pdo->prepare("INSERT INTO users(name,email,password_hash,role,is_active) VALUES(?,?,?,'employee',0)")
-
-
-
-                                    ->execute([$managerName, $managerEmail, password_hash($temporaryPassword, PASSWORD_DEFAULT)]);
-
-
-
-                                $managerId = (int)$pdo->lastInsertId();
-                                $newManagerCreated = true;
+                                $managerId = (int)$manager['id'];
                             }
 
 
@@ -789,10 +895,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                     $tlOwnerStmt->execute([$tlName]);
                                     $existingTlOwner = $tlOwnerStmt->fetch(PDO::FETCH_ASSOC);
 
-                                    if ($existingTlOwner && (int)$existingTlOwner['manager_id'] !== $managerId) {
-                                        throw new RuntimeException(
-                                            "TL '{$tlName}' is already assigned to another Manager. A TL cannot belong to multiple Managers."
-                                        );
+                                    if ($existingTlOwner) {
+                                        if ((int)$existingTlOwner['is_active'] !== 1) {
+                                            throw new RuntimeException("TL '{$tlName}' already exists but is inactive. Activate it in TL Master; a duplicate will not be created.");
+                                        }
+                                        if ((int)$existingTlOwner['manager_id'] !== $managerId) {
+                                            throw new RuntimeException(
+                                                "TL '{$tlName}' is already assigned to another Manager. A TL cannot belong to multiple Managers."
+                                            );
+                                        }
                                     }
 
                                     $pdo->prepare("
@@ -958,6 +1069,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                                 throw new RuntimeException('Designation is required.');
 
+                            if (!isset($designationSet[strtolower(trim($designation))]))
+                                throw new RuntimeException("Designation '{$designation}' is not in the active Designation Master. Add or activate it in Master Management, then retry.");
+
 
 
                             if (!in_array($department, $departments, true))
@@ -974,6 +1088,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                                 throw new RuntimeException('Employee Role is required.');
 
+                            if (!isset($employeeRoleSet[strtolower(trim($employeeRole))]))
+                                throw new RuntimeException("Employee Role '{$employeeRole}' is not in the active Employee Role Master. Add or activate it in Master Management, then retry.");
+
 
 
                             if (!in_array($status, $statuses, true))
@@ -984,7 +1101,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
 
 
-                            $managerRole = $newManagerCreated ? 'manager' : (string)($manager['role'] ?? '');
+                            $managerRole = strtolower(trim((string)($manager['role'] ?? '')));
                             if (!in_array($managerRole, ['manager', 'training_manager'], true)) {
                                 throw new RuntimeException('Selected Manager must have Manager or Training Manager role.');
                             }
@@ -1339,7 +1456,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                             $pdo->commit();
 
-
+                            if (is_array($createdManagerForRow)) {
+                                $createdManagerAccounts[strtolower($createdManagerForRow['email'])] = $createdManagerForRow;
+                            }
 
                             $processed++;
 
@@ -1473,7 +1592,7 @@ layout_header('Bulk Upload');
 
 
 
-    <p class="muted">Upload a CSV UTF-8 file. New Manager accounts, TLs and Processes are created automatically.
+    <p class="muted">Upload a CSV UTF-8 file. Existing active Manager accounts are reused; missing Manager accounts and TL masters are created automatically after confirmation.
 
 
 
@@ -1485,15 +1604,12 @@ layout_header('Bulk Upload');
 
 
 
-        <strong>Automatic master creation:</strong> New Managers are created with role employee and login disabled
+        <strong>Manager validation:</strong> Existing active Manager or Training Manager accounts are reused. If the email is new, an active Manager account is created automatically with a one-time temporary password.
 
 
 
-        (is_active=0). Admin must manually activate the account and change its role to manager. TL and Process are
-
-
-
-        created and linked automatically. Existing Process assigned to another TL is not reassigned. Floor Code and
+        Final Approver permission does not change Manager eligibility. Existing non-Manager accounts are never modified or converted.
+        TL and Process masters are created and linked automatically. Existing Process assigned to another TL is not reassigned. Floor Code and
 
 
 
@@ -1513,26 +1629,38 @@ layout_header('Bulk Upload');
 
 
 
-    <form method="post" enctype="multipart/form-data">
-
-
-
+    <form method="post" enctype="multipart/form-data" id="bulkUploadForm">
         <?= csrf_field() ?>
-
-
-
-        <input class="form-control mb-2" type="file" name="file" accept=".csv,text/csv" required>
-
-
-
+        <input class="form-control mb-2" type="file" name="file" id="bulkCsvFile" accept=".csv,text/csv" required>
         <small class="text-muted d-block mb-3">Manager Name and Manager Email are required. TL is optional. Floor Code and Block Code are mandatory and must exist in Master Management. Seat Number, System Expertise and Destinations are optional. Status must be Working, Bench, Training (Training Manager only), or Resigned. Excel workbook ko CSV UTF-8 format mein save karein.</small>
+        <div class="small text-muted" id="bulkFileHint">Select a CSV file to review its rows before uploading.</div>
 
-
-
-        <button class="btn btn-primary" type="submit">Upload and Process</button>
-
-
-
+        <div class="modal fade" id="bulkPreviewModal" tabindex="-1" aria-labelledby="bulkPreviewTitle" aria-hidden="true">
+            <div class="modal-dialog modal-xl modal-dialog-scrollable">
+                <div class="modal-content">
+                    <div class="modal-header">
+                        <div>
+                            <h5 class="modal-title" id="bulkPreviewTitle">Review Employee Upload</h5>
+                            <div class="small text-muted" id="bulkPreviewSummary">Checking CSV...</div>
+                        </div>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body">
+                        <div class="alert alert-info py-2">Green rows passed server-side validation. Red rows contain errors; upload is blocked until they are corrected.</div>
+                        <div class="table-responsive">
+                            <table class="table table-sm table-bordered table-hover align-middle">
+                                <thead class="table-light"><tr><th>CSV Line</th><th>EMP Code</th><th>Employee Name</th><th>Manager Email</th><th>Status</th><th>Preview Result / Why not ready</th></tr></thead>
+                                <tbody id="bulkPreviewRows"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-light" data-bs-dismiss="modal">Cancel</button>
+                        <button type="submit" class="btn btn-primary" id="bulkUploadConfirm">Upload to Server</button>
+                    </div>
+                </div>
+            </div>
+        </div>
     </form>
 
 
@@ -1547,10 +1675,184 @@ layout_header('Bulk Upload');
 
     <?php endif; ?>
 
-
+    <?php if (!empty($createdManagerAccounts)): ?>
+        <div class="alert alert-warning mt-3">
+            <strong>New Manager Accounts Created — Save These Temporary Passwords Now</strong>
+            <p class="mb-2">Passwords are shown only in this upload result and are not stored in plaintext. Share securely and ask each Manager to change the password after first login.</p>
+            <div class="table-responsive">
+                <table class="table table-sm table-bordered mb-0">
+                    <thead><tr><th>Manager Name</th><th>Email</th><th>Temporary Password</th></tr></thead>
+                    <tbody>
+                    <?php foreach ($createdManagerAccounts as $account): ?>
+                        <tr>
+                            <td><?= e($account['name']) ?></td>
+                            <td><?= e($account['email']) ?></td>
+                            <td><code><?= e($account['temporary_password']) ?></code></td>
+                        </tr>
+                    <?php endforeach; ?>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    <?php endif; ?>
 
 </div>
 
 
+
+
+<script>
+(function () {
+    const form = document.getElementById('bulkUploadForm');
+    const fileInput = document.getElementById('bulkCsvFile');
+    const tbody = document.getElementById('bulkPreviewRows');
+    const summary = document.getElementById('bulkPreviewSummary');
+    const hint = document.getElementById('bulkFileHint');
+    const confirmButton = document.getElementById('bulkUploadConfirm');
+    const modalElement = document.getElementById('bulkPreviewModal');
+    if (!form || !fileInput || !modalElement) return;
+
+    const requiredHeaders = [
+        'emp_code','name','doj','manager_name','manager_email','designation',
+        'department','employee_role','process_name','process_code','status',
+        'floor_code','block_code','shift_time','working_days'
+    ];
+    const normalize = value => String(value || '').replace(/^\uFEFF/, '').trim().toLowerCase().replace(/[ -]/g, '_');
+
+    function parseCsv(text) {
+        const rows = [];
+        let row = [], cell = '', quoted = false;
+        for (let i = 0; i < text.length; i++) {
+            const ch = text[i];
+            if (quoted) {
+                if (ch === '"' && text[i + 1] === '"') { cell += '"'; i++; }
+                else if (ch === '"') quoted = false;
+                else cell += ch;
+            } else if (ch === '"') quoted = true;
+            else if (ch === ',') { row.push(cell); cell = ''; }
+            else if (ch === '\n') { row.push(cell.replace(/\r$/, '')); rows.push(row); row = []; cell = ''; }
+            else cell += ch;
+        }
+        if (cell.length || row.length) { row.push(cell.replace(/\r$/, '')); rows.push(row); }
+        return rows;
+    }
+
+    function cell(value) {
+        const td = document.createElement('td');
+        td.textContent = value || '—';
+        return td;
+    }
+
+    fileInput.addEventListener('change', function () {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+        if (!/\.csv$/i.test(file.name)) {
+            alert('Please select a CSV file. Save your Excel workbook as CSV UTF-8.');
+            fileInput.value = '';
+            return;
+        }
+        const reader = new FileReader();
+        reader.onload = function () {
+            const records = parseCsv(String(reader.result || ''));
+            tbody.replaceChildren();
+            if (records.length < 2) {
+                alert('CSV file has no employee data rows.');
+                fileInput.value = '';
+                return;
+            }
+            const headers = records[0].map(normalize);
+            const index = {};
+            headers.forEach((h, i) => { if (h) index[h] = i; });
+            const missingHeaders = requiredHeaders.filter(h => !(h in index));
+            const counts = {};
+            records.slice(1).forEach(r => {
+                const code = String(r[index.emp_code] || '').trim().toLowerCase();
+                if (code) counts[code] = (counts[code] || 0) + 1;
+            });
+
+            let ready = 0, failed = 0, dataRows = 0;
+            summary.textContent = 'Running server-side checks (Manager roles, master mappings and business rules)...';
+            confirmButton.disabled = true;
+            const payload = new FormData(form);
+            payload.append('ajax_validate', '1');
+            fetch(window.location.href, { method: 'POST', body: payload, credentials: 'same-origin' })
+                .then(async response => { const data = await response.json(); if (!response.ok || !data.ok) throw new Error(data.error || 'Server validation failed.'); return data; })
+                .then(data => {
+                    tbody.replaceChildren();
+                    data.rows.forEach(item => {
+                        const tr = document.createElement('tr');
+                        tr.className = item.errors.length ? 'table-danger' : 'table-success';
+                        tr.append(cell(String(item.line)));
+                        tr.append(cell(item.emp_code));
+                        tr.append(cell(item.name));
+                        tr.append(cell(item.manager_email));
+                        tr.append(cell(item.status));
+                        const result = document.createElement('td');
+                        result.textContent = item.errors.length ? item.errors.join(' | ') : 'All server-side checks passed.';
+                        tr.append(result); tbody.append(tr);
+                    });
+                    summary.textContent = `${file.name} | ${data.total} data row(s) | ${data.ready} passed | ${data.failed} error row(s)`;
+                    if (data.failed > 0) {
+                        confirmButton.disabled = true;
+                        hint.textContent = 'Upload blocked: correct the red rows in the CSV and select the file again.';
+                    } else {
+                        confirmButton.disabled = data.total === 0;
+                        hint.textContent = 'All rows passed server-side validation. You can now upload.';
+                    }
+                    bootstrap.Modal.getOrCreateInstance(modalElement).show();
+                })
+                .catch(error => {
+                    summary.textContent = 'Validation could not be completed.';
+                    tbody.replaceChildren();
+                    const tr=document.createElement('tr'); tr.className='table-danger'; const td=document.createElement('td'); td.colSpan=6; td.textContent=error.message; tr.append(td); tbody.append(tr);
+                    confirmButton.disabled = true;
+                    bootstrap.Modal.getOrCreateInstance(modalElement).show();
+                });
+            return;
+            records.slice(1).forEach((r, i) => {
+                if (r.every(v => !String(v || '').trim())) return;
+                dataRows++;
+                const get = key => String(r[index[key]] || '').trim();
+                const code = get('emp_code'), name = get('name'), managerEmail = get('manager_email'), status = get('status');
+                const problems = [];
+                if (missingHeaders.length) problems.push('Missing CSV columns: ' + missingHeaders.join(', '));
+                ['emp_code','name','doj','manager_name','manager_email','designation','department','employee_role','process_name','process_code','status','floor_code','block_code','shift_time','working_days']
+                    .forEach(key => { if (key in index && !get(key)) problems.push(key.replace(/_/g, ' ') + ' is blank'); });
+                if (managerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(managerEmail)) problems.push('Manager Email format is invalid');
+                if (code && counts[code.toLowerCase()] > 1) problems.push('Duplicate EMP Code in this CSV');
+                const tr = document.createElement('tr');
+                tr.className = problems.length ? 'table-danger' : 'table-success';
+                tr.append(cell(String(i + 2)));
+                tr.append(cell(code));
+                tr.append(cell(name));
+                tr.append(cell(managerEmail));
+                tr.append(cell(status));
+                const result = document.createElement('td');
+                result.textContent = problems.length ? problems.join('; ') : 'Basic checks passed — server will verify master mappings and business rules.';
+                tr.append(result);
+                tbody.append(tr);
+                if (problems.length) failed++; else ready++;
+            });
+            summary.textContent = `${file.name} | ${dataRows} data row(s) | ${ready} ready for server validation | ${failed} row(s) with basic issues`;
+            hint.textContent = `${file.name} selected. Review the preview before uploading.`;
+            confirmButton.disabled = dataRows === 0 || missingHeaders.length > 0;
+            const modal = bootstrap.Modal.getOrCreateInstance(modalElement);
+            modal.show();
+        };
+        reader.onerror = function () {
+            alert('Could not read this CSV file. Please try again.');
+            fileInput.value = '';
+        };
+        reader.readAsText(file);
+    });
+
+    form.addEventListener('submit', function (event) {
+        if (!fileInput.files || !fileInput.files.length) {
+            event.preventDefault();
+            alert('Please select a CSV file first.');
+        }
+    });
+})();
+</script>
 
 <?php layout_footer(); ?>
