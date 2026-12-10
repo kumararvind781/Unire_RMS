@@ -203,6 +203,15 @@ foreach ($sidebarLinks as $index => $link) {
     echo '</a>';
 }
 
+// Self-service password change is available to every authenticated role.
+$passwordHref = 'change_password.php';
+$passwordActive = ($currentPage === $passwordHref) ? ' active' : '';
+echo '<a class="side-link' . $passwordActive . '" href="' . e($passwordHref) . '"' .
+    ($passwordActive !== '' ? ' aria-current="page"' : '') . '>';
+echo '<span class="side-icon" aria-hidden="true">🔒</span>';
+echo '<span>Change Password</span>';
+echo '</a>';
+
 echo '</nav>';
 echo '<div class="sidebar-bottom">';
 echo '<span class="sidebar-bottom-mark">U</span>';

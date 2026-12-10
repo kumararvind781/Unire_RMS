@@ -241,6 +241,9 @@ layout_header('User Management');
                 <?php endif; ?>
             </small>
         </div>
+        <div class="mt-2">
+            <a class="btn btn-sm btn-outline-primary" href="change_password.php">Change My Password</a>
+        </div>
     </div>
 
     <?php if ($msg !== ''): ?>
