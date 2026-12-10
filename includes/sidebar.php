@@ -32,10 +32,28 @@ $sidebarLinks = [
 
 // Count only requests currently awaiting a decision from the logged-in user.
 $pendingRequestCount = 0;
+$finalApprovalCount = 0;
 $sidebarUserId = (int) ($layoutUser['id'] ?? 0);
 
 try {
     global $pdo;
+
+    if (isset($pdo) && $pdo instanceof PDO) {
+        // Final Approval badge: all movement and resource requests waiting for final approval.
+        $finalMovementCount = (int) $pdo->query("
+            SELECT COUNT(*)
+            FROM movement_requests
+            WHERE approval_stage = 'pending_final'
+        ")->fetchColumn();
+
+        $finalResourceCount = (int) $pdo->query("
+            SELECT COUNT(*)
+            FROM resource_requests
+            WHERE status = 'pending_final'
+        ")->fetchColumn();
+
+        $finalApprovalCount = $finalMovementCount + $finalResourceCount;
+    }
 
     if ($sidebarUserId > 0 && isset($pdo) && $pdo instanceof PDO) {
         if ($sidebarRole === 'manager') {
@@ -174,6 +192,12 @@ foreach ($sidebarLinks as $index => $link) {
         $badgeClass = $pendingRequestCount > 0 ? 'bg-danger' : 'bg-secondary';
         echo '<span class="badge rounded-pill ' . $badgeClass . ' ms-auto">' .
             (int) $pendingRequestCount . '</span>';
+    }
+
+    if ($href === 'approvals.php') {
+        $badgeClass = $finalApprovalCount > 0 ? 'bg-warning text-dark' : 'bg-secondary';
+        echo '<span class="badge rounded-pill ' . $badgeClass . ' ms-auto">' .
+            (int) $finalApprovalCount . '</span>';
     }
 
     echo '</a>';

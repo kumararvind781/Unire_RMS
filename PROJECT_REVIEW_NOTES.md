@@ -39,3 +39,19 @@ Therefore, do not run `ADD COLUMN source_tl_id` or `ADD KEY idx_mr_source_tl_sta
 - Existing databases must run `database/migration_exit_bench_notifications.sql` once after backup.
 
 Validation: all PHP files pass `php -l`. This remains a static review; no live MySQL database connection or browser/end-to-end role testing was available in this run.
+
+
+## December 9, 2026 — Full project audit and notification update
+
+- Added shared active-employee and Billable / Non-Billable / Management Resource SQL rules for Dashboard, Process Management and Resource Data Audit.
+- Aligned Dashboard, Process Management and Resource Data Audit active filters, including `account_status <> 'Left'`.
+- Billable Maker / Checker / TL actuals now exclude Non-Billable and MR resources; MR is reported separately.
+- All Employees, Reports, Dashboard Training list, Resource Data Audit and Employee Form display the effective billing classification.
+- HR allocation now assigns a request to its selected Manager / Training Manager; Training Manager allocations remain Non-Billable.
+- Final movement approval preserves an intentional Non-Billable Working classification, applies Non-Billable for Bench / Training / Training Manager destinations, and reclassifies a Training Manager resource moved into Operations as Billable.
+- Movement submission emails the assigned first-stage reviewer. First-stage decisions notify both Managers and copy active Final Approvers. Final approve / reject notifies both Managers. Final approved movement completion notifies both Managers plus optional management CC recipients.
+- Resource request decisions / allocations notify the requesting or selected Manager. New-hire and HR process-change events automatically target active HR users.
+- Email Settings now supports optional additional To / CC, validates addresses before replacing saved recipients, and removes BCC because the supplied schema only supports `to` / `cc`.
+- Email delivery/logging exceptions are non-blocking. Existing PHP `mail()` transport is retained; SMTP delivery was not tested.
+
+Validation: all 30 PHP files pass `php -l`. Event keys were cross-checked against Email Notification Settings. This is a static review only; live database, browser, role-based workflow and email delivery tests must be completed on a staging copy.

@@ -80,3 +80,13 @@ The updated PHP files have passed PHP syntax checks. Live database behaviour and
 - Dashboard and Process Management active resource counts exclude Left, Resigned, Absconding, Long Leave, Asked to Leave and Terminated records, and exclude account-status Left records.
 
 For an existing database, back up the database and run `database/migration_exit_bench_notifications.sql` once. The supplied `database/schema.sql` is a schema-only file based on the Nov 30, 2026 database export and includes the current tables/columns; do not import it over an existing live database.
+
+
+## December 9, 2026 — Billing consistency and email notifications
+
+- Dashboard, Process Management and Resource Data Audit use shared active-resource and billing classification rules. All Employees and Reports display and filter the effective billing classification.
+- Training Manager resources, Bench and Training employees are Non-Billable; Management Resources are counted separately; only active Working Billable employees contribute to Billable counts and Manager Bench percentage.
+- Movement request submission notifies the assigned first-stage reviewer. First-stage decisions notify both Managers and copy active Final Approvers. Final decisions notify both Managers. Final approved movement completion notifies both Managers and optional CC recipients.
+- HR and resource-request notifications use active user email addresses where the workflow has an automatic recipient. Additional To / CC addresses are configured in Email Notification Settings; CC is optional.
+- Email transport remains PHP `mail()` using `config/config.php`. Configure and test the server mail relay before production use.
+- See `AUDIT_AND_CHANGELOG.md` for classification rules, event routing and validation limits.

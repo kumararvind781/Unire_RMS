@@ -5,7 +5,12 @@ roles(['super_admin', 'admin', 'hr', 'approver', 'manager']);
 $user = current_user();
 $role = (string)($user['role'] ?? '');
 $params = [];
-$where = "e.status NOT IN ('Left','Resigned','Absconding') AND COALESCE(e.exit_case,'Active')='Active'";
+$where = app_active_employee_sql('e');
+$billableWhere = app_billable_employee_sql('e', 'u');
+$nonBillableWhere = app_non_billable_employee_sql('e', 'u');
+$managementResourceWhere = app_management_resource_sql('e', 'u');
+$effectiveBillingSql = app_effective_billing_type_sql('e', 'u');
+$effectiveBillingConflictSql = app_effective_billing_type_sql('e', 'manager');
 if ($role === 'manager') {
     $where .= ' AND e.manager_id=?';
     $params[] = (int)$user['id'];
@@ -16,7 +21,7 @@ if ($role === 'manager') {
 $conflictSql = "
     SELECT
         e.id,e.emp_code,e.name,e.manager_id,e.tl_name,e.process_name,e.process_code,
-        e.status,e.billing_type,
+        e.status,{$effectiveBillingConflictSql} AS billing_type,
         manager.name AS employee_manager,
         tl.tl_name AS master_tl,
         tl_manager.name AS master_manager,
@@ -59,9 +64,9 @@ $countSql = "
     SELECT u.id AS manager_id,u.name AS manager_name,p.id AS process_id,
            p.process_name,p.process_code,
            COUNT(DISTINCT e.id) AS total_resources,
-           COUNT(DISTINCT CASE WHEN e.status='Working' AND COALESCE(e.billing_type,'Billable')='Billable' THEN e.id END) AS billable,
-           COUNT(DISTINCT CASE WHEN COALESCE(e.billing_type,'')='Non-Billable' OR e.status IN ('Bench','Training') THEN e.id END) AS non_billable,
-           COUNT(DISTINCT CASE WHEN COALESCE(e.billing_type,'')='Management Resource' THEN e.id END) AS management_resource,
+           COUNT(DISTINCT CASE WHEN $billableWhere THEN e.id END) AS billable,
+           COUNT(DISTINCT CASE WHEN $nonBillableWhere THEN e.id END) AS non_billable,
+           COUNT(DISTINCT CASE WHEN $managementResourceWhere THEN e.id END) AS management_resource,
            GROUP_CONCAT(DISTINCT CASE WHEN mapping.id IS NOT NULL THEN tl.tl_name END ORDER BY tl.tl_name SEPARATOR ', ') AS assigned_tls
     FROM employees e
     JOIN users u ON u.id=e.manager_id

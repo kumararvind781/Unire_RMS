@@ -124,17 +124,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 . "{$decisionRoleLabel} Decision: " . strtoupper($action) . "\n"
                 . "Decision By: {$user['name']}\nRemarks: {$reason}\n"
                 . "Status: Sent to Final Approver for final decision.\n";
-            $senderEmail = app_user_email($pdo, (int)$movement['requested_by']);
-            $finalApproverEmails = app_movement_final_approver_emails($pdo, (int)$movement['target_manager_id']);
+            // Both managers receive the first-stage decision; Final Approvers are copied.
+            $managerEmails = app_movement_manager_emails($pdo, $mailMovement);
+            $finalApproverEmails = app_movement_final_approver_emails($pdo);
 
-            // Reuse the existing configured movement-decision email event.
             app_mail(
                 $pdo,
                 $config,
                 'movement_manager_decision',
                 "Movement request {$movement['request_code']} - " . strtoupper($action) . " by {$decisionRoleLabel}",
                 $mailBody . "\nPlease sign in to UNIRE RMS to review the request.",
-                $senderEmail ? [$senderEmail] : [],
+                $managerEmails,
                 $finalApproverEmails
             );
         } catch (Throwable $e) {
@@ -260,12 +260,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         exit('Not authorized for this request stage.');
     }
 
+    // Notify the request owner/manager automatically. CC Final Approvers when
+    // a first-stage manager decision sends the resource request to final review.
+    $resourceManagerEmails = app_user_emails($pdo, [
+        (int)($r['requested_by'] ?? 0),
+        (int)($r['current_manager_id'] ?? 0)
+    ]);
+    $resourceFinalCc = (($r['status'] ?? '') === 'pending_current_manager' && $st === 'pending_final')
+        ? app_movement_final_approver_emails($pdo)
+        : [];
+
     app_mail(
         $pdo,
         $config,
         'resource_request_decision',
         "Resource request {$r['request_code']} updated",
-        "Request {$r['request_code']} status: {$st}. Remarks: {$reason}"
+        "Request {$r['request_code']} status: {$st}.\nDecision By: " . (string)($user['name'] ?? '') . "\nRemarks: {$reason}",
+        $resourceManagerEmails,
+        $resourceFinalCc
     );
     redirect('requests.php');
 }

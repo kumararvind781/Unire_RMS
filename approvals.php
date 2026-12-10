@@ -89,11 +89,38 @@ function finalize_movement(PDO $pdo, array $r, int $actor, string $decision, str
         }
     }
 
-    // Keep Billing Type aligned with the current employee-status rules.
-    if (in_array((string)($r['new_status'] ?? ''), ['Bench','Training'], true)) {
+    // Keep Billing Type aligned with the destination Manager and employee's
+    // existing classification. Moving a Training resource into Operations makes
+    // it Billable; an intentionally Non-Billable Working resource stays Non-Billable.
+    $managerRolesStmt = $pdo->prepare("SELECT id, role FROM users WHERE id IN (?, ?)");
+    $managerRolesStmt->execute([
+        (int)($old['manager_id'] ?? 0),
+        (int)($r['target_manager_id'] ?? 0)
+    ]);
+    $managerRoles = [];
+    foreach ($managerRolesStmt->fetchAll(PDO::FETCH_ASSOC) as $managerRoleRow) {
+        $managerRoles[(int)$managerRoleRow['id']] = (string)$managerRoleRow['role'];
+    }
+    $oldManagerRole = $managerRoles[(int)($old['manager_id'] ?? 0)] ?? '';
+    $targetManagerRole = $managerRoles[(int)($r['target_manager_id'] ?? 0)] ?? '';
+
+    if (
+        $targetManagerRole === 'training_manager'
+        || in_array((string)($r['new_status'] ?? ''), ['Bench', 'Training'], true)
+    ) {
         $set[] = "billing_type = 'Non-Billable'";
-    } elseif (($r['new_status'] ?? '') === 'Working' && ($old['billing_type'] ?? '') !== 'Management Resource') {
-        $set[] = "billing_type = 'Billable'";
+    } elseif (($r['new_status'] ?? '') === 'Working') {
+        $newEmployeeRole = strtolower(trim((string)($r['new_role'] ?? $old['employee_role'] ?? '')));
+        $oldBillingType = (string)($old['billing_type'] ?? '');
+        if (in_array($newEmployeeRole, ['mr', 'management resource'], true)) {
+            if ($oldBillingType !== 'Non-Billable') {
+                $set[] = "billing_type = 'Management Resource'";
+            }
+        } elseif ($oldManagerRole === 'training_manager' || $oldBillingType === 'Management Resource') {
+            $set[] = "billing_type = 'Billable'";
+        } elseif (!in_array($oldBillingType, ['Billable', 'Non-Billable'], true)) {
+            $set[] = "billing_type = 'Billable'";
+        }
     }
 
     // Ownership changes from the old/current manager to the selected target manager.
@@ -198,6 +225,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     $hrProcessChangeEmails = [];
+    $processedMovementIds = [];
     $pdo->beginTransaction();
     try {
         foreach ($ids as $id) {
@@ -219,6 +247,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             $hrDetails = finalize_movement($pdo, $r, (int)current_user()['id'], $decision, $reason);
+            $processedMovementIds[] = $id;
             if ($hrDetails !== null) {
                 $hrProcessChangeEmails[] = $hrDetails;
             }
@@ -252,13 +281,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $config,
             'hr_process_change_final_approval',
             'HR Alert: Employee Process Change Approved',
-            "The following employee process change(s) were approved at final stage:\n\n" . implode("\n\n------------------------------\n\n", $sections) . "\n\nThis is an automated notification. Please do not reply."
+            "The following employee process change(s) were approved at final stage:\n\n" . implode("\n\n------------------------------\n\n", $sections) . "\n\nThis is an automated notification. Please do not reply.",
+            app_role_emails($pdo, ['hr'])
         );
     }
 
-    // Final decision: notify Manager A and Manager A's reporting manager.
-    // Process-change circulation is a separate event with its own configured To/CC/BCC.
-    foreach ($ids as $mailId) {
+    // Final decision: notify both source/current and destination/requesting Managers.
+    // Additional recipients are managed through optional CC on Email Notification Settings.
+    foreach ($processedMovementIds as $mailId) {
         $mailStmt = $pdo->prepare("
             SELECT m.*, e.name AS employee_name, e.emp_code,
                    cm.name AS current_manager, tm.name AS target_manager,
@@ -273,11 +303,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $mailMovement = $mailStmt->fetch(PDO::FETCH_ASSOC);
         if (!$mailMovement) continue;
 
-        $managerAEmail = app_user_email($pdo, (int)$mailMovement['requested_by']);
-        $managerAReportingEmails = app_reporting_manager_or_fallback_emails($pdo, (int)$mailMovement['requested_by']);
-        $finalRecipients = array_values(array_unique(array_filter(array_merge(
-            $managerAEmail ? [$managerAEmail] : [], $managerAReportingEmails
-        ))));
+        $managerRecipients = app_movement_manager_emails($pdo, $mailMovement);
 
         $historyStmt = $pdo->prepare("SELECT old_data,new_data FROM employee_movements WHERE movement_request_id=? ORDER BY id DESC LIMIT 1");
         $historyStmt->execute([$mailId]);
@@ -301,12 +327,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             : "\nThe movement request has been rejected. Existing employee details remain unchanged.\n";
         app_mail($pdo, $config, 'movement_final_decision',
             "Movement request {$mailMovement['request_code']} - Final " . strtoupper($decision),
-            $finalBody, $finalRecipients);
+            $finalBody, $managerRecipients);
 
-        if ($decision === 'approve' && $changed) {
-            app_mail($pdo, $config, 'movement_management_process_change',
-                "Process Change Completed: {$mailMovement['employee_name']} ({$mailMovement['emp_code']})",
-                $finalBody . "Process changed from: {$oldProcess} ({$oldCode})\nProcess changed to: {$newProcess} ({$newCode})\nThis is an automated management circulation notification.\n");
+        if ($decision === 'approve') {
+            $processChangeText = $changed
+                ? "Process changed from: {$oldProcess} ({$oldCode})\nProcess changed to: {$newProcess} ({$newCode})\n"
+                : "Process remained unchanged: {$newProcess} ({$newCode})\n";
+
+            // Final movement completion goes to both Managers plus optional
+            // management CC recipients configured for this event.
+            app_mail(
+                $pdo,
+                $config,
+                'movement_management_process_change',
+                "Final Movement Completed: {$mailMovement['employee_name']} ({$mailMovement['emp_code']})",
+                $finalBody . $processChangeText . "This is the final movement completion notification.\n",
+                $managerRecipients
+            );
         }
     }
 

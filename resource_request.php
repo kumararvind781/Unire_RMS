@@ -170,7 +170,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         "Requested By: " . (string)$user['name'] . "\n" .
         "Manager: " . (string)($pdo->query("SELECT name FROM users WHERE id=" . $managerId)->fetchColumn() ?: '') . "\n" .
         "Process: " . $selectedProcess['name'] . "\n" .
-        "Quantity: $quantity\nStatus: Pending HR"
+        "Quantity: $quantity\nStatus: Pending HR",
+        app_role_emails($pdo, ['hr'])
     );
 
     redirect('requests.php');

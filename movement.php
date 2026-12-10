@@ -403,6 +403,55 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $columns = ['request_code', 'employee_id', 'requested_by', 'current_manager_id', 'target_manager_id', 'movement_reason', 'movement_date', 'new_designation', 'new_department', 'new_role', 'new_process_name', 'new_process_code', 'new_system_expertise', 'new_destinations', 'new_status', 'new_seat_number', 'new_tl_name', 'new_shift_time', 'new_working_days', 'new_week_offs', 'new_floor_id', 'new_block_id', 'approval_stage', 'target_training_manager_id', 'source_manager_id', 'source_process_id', 'resource_role', 'target_tl_id', 'source_tl_id'];
         $values = [$code, $employeeId ?: null, $uid, $employee['manager_id'] ?? $sourceManagerId, $targetManagerId, $reason, $moveDate, $newDesignation, $newDepartment, $newRole, $newProcessName, $newProcessCode, $newSystem, $newDestinations, $newStatus, $newSeat, $targetTlName, $newShift, $workingDays, $weekOffs, $floorId, $blockId, $stage, $targetTrainingManagerId, $sourceManagerId ?: null, $sourceProcessId ?: null, $resourceRole ?: null, $targetTlId ?: null, $sourceTlId ?: null];
         $pdo->prepare('INSERT INTO movement_requests (' . implode(',', $columns) . ') VALUES (' . implode(',', array_fill(0, count($columns), '?')) . ')')->execute($values);
+
+        try {
+            // Notify the first-stage reviewer automatically; configured To/CC are additional recipients.
+            $movementId = (int)$pdo->lastInsertId();
+            $mailStmt = $pdo->prepare("
+                SELECT m.*, e.name AS employee_name, e.emp_code,
+                       cm.name AS current_manager, tm.name AS target_manager,
+                       e.process_name AS old_process_name
+                FROM movement_requests m
+                LEFT JOIN employees e ON e.id=m.employee_id
+                LEFT JOIN users cm ON cm.id=m.current_manager_id
+                LEFT JOIN users tm ON tm.id=m.target_manager_id
+                WHERE m.id=?
+            ");
+            $mailStmt->execute([$movementId]);
+            $mailMovement = $mailStmt->fetch(PDO::FETCH_ASSOC) ?: [
+                'request_code' => $code,
+                'movement_reason' => $reason,
+                'current_manager' => '',
+                'target_manager' => ''
+            ];
+    
+            $reviewerIds = [];
+            if ($stage === 'pending_manager') {
+                $reviewerIds[] = ($sourceRole === 'training_manager')
+                    ? $targetManagerId
+                    : ($sourceManagerId ?: (int)($employee['manager_id'] ?? 0));
+            } elseif ($stage === 'pending_training') {
+                $reviewerIds[] = (int)($targetTrainingManagerId ?? $targetManagerId);
+            }
+    
+            $reviewerEmails = $reviewerIds
+                ? app_user_emails($pdo, $reviewerIds)
+                : app_movement_final_approver_emails($pdo);
+    
+            app_mail(
+                $pdo,
+                $config,
+                'cross_manager_movement',
+                "New movement request {$code} - Awaiting review",
+                app_movement_email_summary($mailMovement) .
+                    "Submitted By: " . (string)($user['name'] ?? '') . "\n" .
+                    "Current Approval Stage: " . ucwords(str_replace('_', ' ', $stage)) . "\n" .
+                    "Please sign in to UNIRE RMS to review this request.",
+                $reviewerEmails
+            );
+        } catch (Throwable $mailError) {
+            error_log('UNIRE RMS movement submission email failed: ' . $mailError->getMessage());
+        }
         $submittedCode = $code;
         $msg = "Movement request $code submitted successfully.";
         $kind = 'success';
@@ -779,7 +828,12 @@ layout_header('Employee Movement');
             $('targetManagerWrap').style.display = trainingInitiated ? 'block' : 'none';
             $('targetTlWrap').style.display = (rb || trainingInitiated) ? 'block' : 'none'; $('targetProcessWrap').style.display = (rb || trainingInitiated) ? 'block' : 'none';
             $('trainingManagerWrap').style.display = (down && !trainingInitiated) ? 'block' : 'none'; $('trainingTlWrap').style.display = (down && !trainingInitiated) ? 'block' : 'none';
-            $('replacementExtras').style.display = r === 'Replacement' ? 'block' : 'none';
+            // Both Replacement and Bench require shift, working days, floor and block details.
+            $('replacementExtras').style.display = rb ? 'block' : 'none';
+            const allocationHeading = $('replacementExtras').querySelector('h6');
+            if (allocationHeading) {
+                allocationHeading.textContent = r === 'Bench' ? 'Bench Allocation Details' : 'Replacement Allocation Details';
+            }
             $('requestManagerWrap').style.display = down ? 'block' : 'block';
             if (down && <?= $isTrainingManager ? 'true' : 'false' ?>) $('sourceProcessWrap').style.display = 'none';
             fillSource(); fillTarget(); fillTraining(); fillEmployees();

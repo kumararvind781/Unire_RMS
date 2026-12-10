@@ -20,7 +20,8 @@ function employee_page_movement_eligibility(
     return movement_eligibility($doj, $lastMovement, $employeeRole, $status);
 }
 
-$sql = "SELECT e.*,u.name AS manager_name FROM employees e LEFT JOIN users u ON u.id=e.manager_id WHERE 1=1";
+$effectiveBillingSql = app_effective_billing_type_sql('e', 'u');
+$sql = "SELECT e.*,u.name AS manager_name,{$effectiveBillingSql} AS effective_billing_type FROM employees e LEFT JOIN users u ON u.id=e.manager_id WHERE 1=1";
 // Movement eligibility list: include Makers and the special Checker-in-Training group only.
 $sql .= " AND (
     LOWER(TRIM(COALESCE(e.employee_role, ''))) = 'maker'
@@ -47,7 +48,7 @@ $filterEligibility = trim((string)($_GET['eligibility'] ?? ''));
 if (!in_array($filterEligibility, ['', 'High', 'Medium', 'Low'], true)) $filterEligibility = '';
 $sort = (string)($_GET['sort'] ?? 'manager_name');
 $dir = strtoupper((string)($_GET['dir'] ?? 'ASC')) === 'DESC' ? 'DESC' : 'ASC';
-$sortMap = ['name'=>'e.name','emp_code'=>'e.emp_code','doj'=>'e.doj','manager_name'=>'u.name','tl_name'=>'e.tl_name','designation'=>'e.designation','department'=>'e.department','process_name'=>'e.process_name','status'=>'e.status','billing_type'=>'e.billing_type'];
+$sortMap = ['name'=>'e.name','emp_code'=>'e.emp_code','doj'=>'e.doj','manager_name'=>'u.name','tl_name'=>'e.tl_name','designation'=>'e.designation','department'=>'e.department','process_name'=>'e.process_name','status'=>'e.status','billing_type'=>'effective_billing_type'];
 if (!isset($sortMap[$sort])) $sort='manager_name';
 if ($filterManager > 0) { $sql .= " AND e.manager_id=?"; $args[]=$filterManager; }
 if ($filterTl !== '') { $sql .= " AND e.tl_name=?"; $args[]=$filterTl; }
@@ -58,7 +59,7 @@ if (!empty($_GET['q'])) {
     array_push($args,$term,$term,$term,$term,$term,$term);
 }
 if (!empty($_GET['status'])) { $sql .= " AND e.status=?"; $args[]=(string)$_GET['status']; }
-if ($filterBilling !== '') { $sql .= " AND e.billing_type=?"; $args[]=$filterBilling; }
+if ($filterBilling !== '') { $sql .= " AND {$effectiveBillingSql}=?"; $args[]=$filterBilling; }
 $sql .= " ORDER BY {$sortMap[$sort]} {$dir},e.name ASC";
 $s = $pdo->prepare($sql);
 $s->execute($args);
@@ -231,7 +232,7 @@ layout_header('All Employees');
                         'Employee Code' => $r['emp_code'] ?? '',
                         'Name' => $r['name'] ?? '',
                         'Date of Joining' => $r['doj'] ?? '',
-                        'Billing Type' => $r['billing_type'] ?? '',
+                        'Billing Type' => $r['effective_billing_type'] ?? $r['billing_type'] ?? '',
                         'Manager' => $r['manager_name'] ?? '',
                         'TL' => $r['tl_name'] ?? '',
                         'Designation' => $r['designation'] ?? '',
@@ -259,7 +260,7 @@ layout_header('All Employees');
                         <td><?= e($r['department'] ?? '') ?></td>
                         <td><?= e($r['process_name'] ?? '') ?><br><small><?= e($r['process_code'] ?? '') ?></small></td>
                         <td><?= e($r['status'] ?? '') ?></td>
-                        <td><?= e($r['billing_type'] ?? '—') ?></td>
+                        <td><?= e($r['effective_billing_type'] ?? $r['billing_type'] ?? '—') ?></td>
                         <td><?= e(employee_page_movement_eligibility(
                             $r['doj'] ?? null,
                             $r['last_movement_date'] ?? null,
@@ -446,11 +447,16 @@ layout_header('All Employees');
             document.getElementById('quickMoveMessage').innerHTML = '';
             const reason = document.getElementById('qmReason');
             function toggle() {
-                const r = reason.value, down = ['Downsize', 'Suspension'].includes(r), replacement = r === 'Replacement';
+                const r = reason.value, down = ['Downsize', 'Suspension'].includes(r), replacement = ['Replacement', 'Bench'].includes(r);
                 document.querySelectorAll('.qm-dest-operational').forEach(x => x.style.display = (!down ? 'block' : 'none'));
                 document.querySelectorAll('.qm-dest-training').forEach(x => x.style.display = (down && quickMoveData.role !== 'training_manager' ? 'block' : 'none'));
                 document.querySelectorAll('.qm-dest-manager').forEach(x => x.style.display = (down && quickMoveData.role === 'training_manager' ? 'block' : 'none'));
+                // Bench and Replacement both require allocation details.
                 document.querySelectorAll('.qm-replacement-extra').forEach(x => x.style.display = replacement ? 'block' : 'none');
+                const allocationHeading = document.querySelector('#quickMoveModal .qm-replacement-extra h6');
+                if (allocationHeading) {
+                    allocationHeading.textContent = r === 'Bench' ? 'Bench Allocation Details' : 'Replacement Allocation Details';
+                }
                 document.getElementById('qmTargetTl').required = !down; document.getElementById('qmTargetProcess').required = !down;
                 document.getElementById('qmTrainingManager').required = down && quickMoveData.role !== 'training_manager';
                 document.getElementById('qmTrainingTl').required = down && quickMoveData.role !== 'training_manager';

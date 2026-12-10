@@ -1001,6 +1001,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             }
                             if ($managerRole === 'training_manager' || in_array($status, ['Bench', 'Training', 'Resigned'], true)) {
                                 $billingType = 'Non-Billable';
+                            } elseif (
+                                in_array(strtolower($employeeRole), ['mr', 'management resource'], true)
+                                && $billingType !== 'Non-Billable'
+                            ) {
+                                $billingType = 'Management Resource';
                             } else {
                                 $billingType = ($billingType !== '') ? $billingType : 'Billable';
                             }

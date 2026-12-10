@@ -79,7 +79,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     week_offs = COALESCE(NULLIF(?, ''), week_offs),
                     destinations = COALESCE(NULLIF(?, ''), destinations),
                     status = 'Working',
-                    billing_type = 'Billable',
+                    billing_type = ?,
                     last_movement_date = CURDATE()
                 WHERE id = ?
             ");
@@ -94,11 +94,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     );
                 }
 
-                // A new-hire request submitted by a manager allocates the resource to that manager.
-                // Requests submitted by non-manager roles leave manager ownership unchanged.
-                $targetManagerId = $request['requester_role'] === 'manager'
-                    ? (int)$request['requested_by']
-                    : (int)($oldEmployee['manager_id'] ?? 0);
+                // Allocate to the requesting Manager or Training Manager.
+                // Training Manager resources remain Non-Billable even with Working status.
+                $targetManagerId = (int)($request['current_manager_id'] ?? 0);
+                if ($targetManagerId < 1) {
+                    $targetManagerId = in_array($request['requester_role'], ['manager', 'training_manager'], true)
+                        ? (int)$request['requested_by']
+                        : (int)($oldEmployee['manager_id'] ?? 0);
+                }
+
+                $targetRoleStmt = $pdo->prepare("SELECT role FROM users WHERE id=? AND is_active=1");
+                $targetRoleStmt->execute([$targetManagerId]);
+                $targetManagerRole = (string)($targetRoleStmt->fetchColumn() ?: '');
+                $allocatedEmployeeRole = trim((string)($request['resource_role'] ?? ''));
+                if ($allocatedEmployeeRole === '') {
+                    $allocatedEmployeeRole = (string)($oldEmployee['employee_role'] ?? '');
+                }
+                $isManagementRole = in_array(strtolower(trim($allocatedEmployeeRole)), ['mr', 'management resource'], true);
+                $targetBillingType = $targetManagerRole === 'training_manager'
+                    ? 'Non-Billable'
+                    : ($isManagementRole ? 'Management Resource' : 'Billable');
 
                 $updateEmployee->execute([
                     $targetManagerId ?: null,
@@ -109,6 +124,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $request['working_days'] ?? '',
                     $request['week_offs'] ?? '',
                     $request['destination'] ?? '',
+                    $targetBillingType,
                     $employeeId
                 ]);
 
@@ -166,12 +182,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $pdo->commit();
 
+            $requestManagerEmails = app_user_emails($pdo, [
+                (int)($request['requested_by'] ?? 0),
+                (int)($request['current_manager_id'] ?? 0)
+            ]);
             app_mail(
                 $pdo,
                 $config,
                 'resource_request_decision',
                 "Resource request {$request['request_code']} allocation updated",
-                $summary
+                $summary,
+                $requestManagerEmails
             );
 
             redirect('hr_resource_allocation.php?id=' . $requestId . '&saved=1');

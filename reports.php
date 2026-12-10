@@ -15,9 +15,11 @@ $tlStmt=$pdo->prepare("SELECT DISTINCT tl_name FROM employees".$tlWhere." ORDER 
 $tlStmt->execute($optionParams); $tls=$tlStmt->fetchAll(PDO::FETCH_COLUMN);
 $where=[];$params=[];
 if($role==='manager'||$role==='training_manager'){ $where[]='e.manager_id=?';$params[]=(int)$user['id']; }
-foreach(['manager_id'=>'e.manager_id','tl_name'=>'e.tl_name','process_name'=>'e.process_name','status'=>'e.status','billing_type'=>'e.billing_type'] as $key=>$col){ if(isset($_GET[$key]) && $_GET[$key]!==''){ $where[]="$col=?";$params[]=$_GET[$key]; } }
+$effectiveBillingSql = app_effective_billing_type_sql('e', 'u');
+foreach(['manager_id'=>'e.manager_id','tl_name'=>'e.tl_name','process_name'=>'e.process_name','status'=>'e.status'] as $key=>$col){ if(isset($_GET[$key]) && $_GET[$key]!==''){ $where[]="$col=?";$params[]=$_GET[$key]; } }
+if(isset($_GET['billing_type']) && $_GET['billing_type']!==''){ $where[]="$effectiveBillingSql=?";$params[]=$_GET['billing_type']; }
 if(!empty($_GET['q'])){ $where[]='(e.name LIKE ? OR e.emp_code LIKE ? OR e.process_code LIKE ?)';$v='%'.trim($_GET['q']).'%';array_push($params,$v,$v,$v); }
-$sql="SELECT e.emp_code,e.name,e.doj,u.name AS manager,e.tl_name,e.designation,e.department,e.employee_role,e.process_name,e.process_code,e.status,e.billing_type,e.seat_number,e.shift_time,e.working_days,e.week_offs,e.exit_case,e.last_movement_date FROM employees e LEFT JOIN users u ON u.id=e.manager_id";
+$sql="SELECT e.emp_code,e.name,e.doj,u.name AS manager,e.tl_name,e.designation,e.department,e.employee_role,e.process_name,e.process_code,e.status,{$effectiveBillingSql} AS billing_type,e.seat_number,e.shift_time,e.working_days,e.week_offs,e.exit_case,e.last_movement_date FROM employees e LEFT JOIN users u ON u.id=e.manager_id";
 if($where)$sql.=' WHERE '.implode(' AND ',$where);
 $sql.=' ORDER BY u.name,e.tl_name,e.process_name,e.name';
 $st=$pdo->prepare($sql);$st->execute($params);$rows=$st->fetchAll(PDO::FETCH_ASSOC);

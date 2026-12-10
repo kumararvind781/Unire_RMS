@@ -409,8 +409,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } elseif (in_array(($data['status'] ?? ''), ['Bench'], true)) {
         $data['billing_type'] = 'Non-Billable';
     } elseif (($data['status'] ?? '') === 'Working') {
-        $data['billing_type'] = in_array(($data['billing_type'] ?? ''), ['Billable','Non-Billable','Management Resource'], true)
+        $selectedBillingType = in_array(($data['billing_type'] ?? ''), ['Billable','Non-Billable','Management Resource'], true)
             ? $data['billing_type'] : 'Billable';
+        $isManagementRole = in_array(strtolower(trim((string)($data['employee_role'] ?? ''))), ['mr','management resource'], true);
+        $data['billing_type'] = ($isManagementRole && $selectedBillingType !== 'Non-Billable')
+            ? 'Management Resource'
+            : $selectedBillingType;
     } else {
         $data['billing_type'] = 'Non-Billable';
     }
@@ -594,6 +598,34 @@ if ($id) {
         $to = new DateTime('today');
         $diff = $from->diff($to);
         $overallExperience = $diff->y . ' year(s), ' . $diff->m . ' month(s)';
+    }
+}
+
+$displayBillingType = (string)($row['billing_type'] ?? 'Billable');
+$displayManagerRole = '';
+if (!empty($row['manager_id'])) {
+    $displayManagerRoleStmt = $pdo->prepare("SELECT role FROM users WHERE id=? LIMIT 1");
+    $displayManagerRoleStmt->execute([(int)$row['manager_id']]);
+    $displayManagerRole = (string)($displayManagerRoleStmt->fetchColumn() ?: '');
+}
+$displayStatus = (string)($row['status'] ?? '');
+$displayActive = !in_array($displayStatus, ['Left','Resigned','Absconding','Long Leave','Asked to Leave','Terminated'], true)
+    && (
+        (string)($row['exit_case'] ?? 'Active') === 'Active'
+        || ($displayStatus === 'Training' && (string)($row['account_status'] ?? 'Working') === 'Working')
+    )
+    && (string)($row['account_status'] ?? 'Working') !== 'Left';
+if ($displayActive) {
+    if ($displayManagerRole === 'training_manager' || in_array($displayStatus, ['Bench','Training'], true) || $displayBillingType === 'Non-Billable') {
+        $displayBillingType = 'Non-Billable';
+    } elseif (
+        $displayManagerRole !== 'training_manager'
+        && ($displayBillingType === 'Management Resource'
+            || in_array(strtolower(trim((string)($row['employee_role'] ?? ''))), ['mr','management resource'], true))
+    ) {
+        $displayBillingType = 'Management Resource';
+    } elseif ($displayStatus === 'Working' && $displayBillingType === 'Billable') {
+        $displayBillingType = 'Billable';
     }
 }
 
@@ -832,9 +864,9 @@ layout_header($layoutTitle);
         <div class="col-md-4" id="billingTypeWrap">
             <label class="form-label">Billing Type</label>
             <select class="form-select" name="billing_type" id="billingType">
-                <option value="Billable" <?= ($row['billing_type'] ?? 'Billable') === 'Billable' ? 'selected' : '' ?>>Billable</option>
-                <option value="Non-Billable" <?= ($row['billing_type'] ?? '') === 'Non-Billable' ? 'selected' : '' ?>>Non-Billable</option>
-                <option value="Management Resource" <?= ($row['billing_type'] ?? '') === 'Management Resource' ? 'selected' : '' ?>>Management Resource</option>
+                <option value="Billable" <?= $displayBillingType === 'Billable' ? 'selected' : '' ?>>Billable</option>
+                <option value="Non-Billable" <?= $displayBillingType === 'Non-Billable' ? 'selected' : '' ?>>Non-Billable</option>
+                <option value="Management Resource" <?= $displayBillingType === 'Management Resource' ? 'selected' : '' ?>>Management Resource</option>
             </select>
             <!-- <small class="text-muted">Manual Update</small> -->
         </div>

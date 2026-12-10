@@ -35,11 +35,12 @@ foreach ($dashboardTargetColumns as $column => $definition) {
  * - Process counts are Manager + Process counts from employee records, counted once per employee.
  * - Bench targets are approved separately for each normal Manager.
  */
-$activeWhere = "e.status NOT IN ('Left','Resigned','Absconding','Long Leave','Asked to Leave','Terminated')
-                AND (
-                    COALESCE(e.exit_case,'Active')='Active'
-                    OR (e.status='Training' AND COALESCE(e.account_status,'Working')='Working')
-                )";
+$activeWhere = app_active_employee_sql('e');
+$activeEmpWhere = app_active_employee_sql('emp');
+$billableWhere = app_billable_employee_sql('e', 'u');
+$nonBillableWhere = app_non_billable_employee_sql('e', 'u');
+$managementResourceWhere = app_management_resource_sql('e', 'u');
+$effectiveBillingSql = app_effective_billing_type_sql('e', 'u');
 
 $total = (int)$pdo->query("SELECT COUNT(*) FROM employees e WHERE $activeWhere")->fetchColumn();
 
@@ -47,56 +48,27 @@ $billable = (int)$pdo->query("
     SELECT COUNT(*) FROM employees e
     LEFT JOIN users u ON u.id=e.manager_id
     WHERE $activeWhere
-      AND e.status='Working'
-      AND COALESCE(e.billing_type,'Billable')='Billable'
-      AND COALESCE(u.role,'') <> 'training_manager'
+      AND $billableWhere
 ")->fetchColumn();
 
 $nonBillable = (int)$pdo->query("
     SELECT COUNT(*) FROM employees e
     LEFT JOIN users u ON u.id=e.manager_id
     WHERE $activeWhere
-      AND (u.role='training_manager'
-           OR COALESCE(e.billing_type,'')='Non-Billable'
-           OR e.status IN ('Bench','Training'))
+      AND $nonBillableWhere
 ")->fetchColumn();
 
 $resigned = (int)$pdo->query("SELECT COUNT(*) FROM employees e WHERE e.status='Resigned'")->fetchColumn();
 $left = (int)$pdo->query("SELECT COUNT(*) FROM employees e WHERE e.status='Left'")->fetchColumn();
-$managementResource = (int)$pdo->query("SELECT COUNT(*) FROM employees e LEFT JOIN users u ON u.id=e.manager_id WHERE $activeWhere AND COALESCE(e.billing_type,'')='Management Resource' AND COALESCE(u.role,'')<>'training_manager'")->fetchColumn();
+$managementResource = (int)$pdo->query("SELECT COUNT(*) FROM employees e LEFT JOIN users u ON u.id=e.manager_id WHERE $activeWhere AND $managementResourceWhere")->fetchColumn();
 
 $managerSql = "
     SELECT u.id,u.name,u.role,
-        COUNT(CASE WHEN e.id IS NOT NULL
-            AND e.status NOT IN ('Left','Resigned','Absconding','Long Leave','Asked to Leave','Terminated')
-            AND (
-                COALESCE(e.exit_case,'Active')='Active'
-                OR (e.status='Training' AND COALESCE(e.account_status,'Working')='Working')
-            ) THEN e.id END) AS total,
-        COUNT(CASE WHEN u.role='manager'
-            AND e.status='Working'
-            AND COALESCE(e.billing_type,'Billable')='Billable'
-            AND COALESCE(e.exit_case,'Active')='Active'
-            AND COALESCE(e.account_status,'Working')<>'Left' THEN e.id END) AS billable,
-        COUNT(CASE WHEN e.id IS NOT NULL
-            AND e.status NOT IN ('Left','Resigned','Absconding','Long Leave','Asked to Leave','Terminated')
-            AND (
-                COALESCE(e.exit_case,'Active')='Active'
-                OR (e.status='Training' AND COALESCE(e.account_status,'Working')='Working')
-            )
-            AND (u.role='training_manager'
-                 OR COALESCE(e.billing_type,'')='Non-Billable'
-                 OR e.status IN ('Bench','Training')) THEN e.id END) AS non_billable,
-        COUNT(CASE WHEN e.id IS NOT NULL AND COALESCE(e.billing_type,'')='Management Resource'
-            AND e.status NOT IN ('Left','Resigned','Absconding','Long Leave','Asked to Leave','Terminated') AND COALESCE(e.exit_case,'Active')='Active'
-            AND (u.role='training_manager' OR e.status<>'Training') THEN e.id END) AS management_resource,
-        COUNT(CASE WHEN u.role='manager' AND e.id IS NOT NULL
-            AND e.status NOT IN ('Left','Resigned','Absconding','Long Leave','Asked to Leave','Terminated')
-            AND (COALESCE(e.exit_case,'Active')='Active'
-                 OR (e.status='Training' AND COALESCE(e.account_status,'Working')='Working'))
-            AND COALESCE(e.account_status,'Working')<>'Left'
-            AND (COALESCE(e.billing_type,'')='Non-Billable' OR e.status IN ('Bench','Training'))
-            THEN e.id END) AS actual_bench,
+        COUNT(CASE WHEN e.id IS NOT NULL AND $activeWhere THEN e.id END) AS total,
+        COUNT(CASE WHEN u.role='manager' AND $activeWhere AND $billableWhere THEN e.id END) AS billable,
+        COUNT(CASE WHEN $activeWhere AND $nonBillableWhere THEN e.id END) AS non_billable,
+        COUNT(CASE WHEN $activeWhere AND $managementResourceWhere THEN e.id END) AS management_resource,
+        COUNT(CASE WHEN u.role='manager' AND $activeWhere AND $nonBillableWhere THEN e.id END) AS actual_bench,
         COALESCE(bt.bench_percentage,0) AS bench_percentage
     FROM users u
     LEFT JOIN employees e ON e.manager_id=u.id
@@ -131,10 +103,10 @@ unset($managerRow);
 
 $trainingSql = "
     SELECT e.id,e.emp_code,e.name,e.status,e.employee_role,e.process_name,e.tl_name,
-           e.billing_type,u.name AS manager_name
+           {$effectiveBillingSql} AS billing_type,u.name AS manager_name
     FROM employees e
     LEFT JOIN users u ON u.id=e.manager_id
-    WHERE e.status NOT IN ('Left','Resigned','Absconding','Long Leave','Asked to Leave','Terminated')
+    WHERE $activeWhere
       AND (
            LOWER(TRIM(COALESCE(e.status,'')))='training'
            OR LOWER(TRIM(COALESCE(e.process_name,'')))='training'
@@ -167,20 +139,12 @@ $processSql = "
         COALESCE(target.approved_tl,0) AS expected_tl,
         COALESCE(target.approved_mr,0) AS expected_mr,
         CASE WHEN target.manager_id IS NULL THEN 0 ELSE 1 END AS target_configured,
-        COUNT(DISTINCT CASE WHEN e.status='Working'
-            AND COALESCE(e.billing_type,'Billable')='Billable'
-            AND u.role <> 'training_manager' THEN e.id END) AS actual_billable,
-        COUNT(DISTINCT CASE WHEN e.id IS NOT NULL
-            AND (u.role='training_manager'
-                 OR COALESCE(e.billing_type,'')='Non-Billable'
-                 OR e.status IN ('Bench','Training'))
-            THEN e.id END) AS actual_non_billable,
+        COUNT(DISTINCT CASE WHEN $billableWhere THEN e.id END) AS actual_billable,
+        COUNT(DISTINCT CASE WHEN $nonBillableWhere THEN e.id END) AS actual_non_billable,
         COUNT(DISTINCT CASE WHEN e.id IS NOT NULL AND LOWER(TRIM(COALESCE(e.employee_role,'')))='maker' THEN e.id END) AS actual_maker,
         COUNT(DISTINCT CASE WHEN e.id IS NOT NULL AND LOWER(TRIM(COALESCE(e.employee_role,'')))='checker' THEN e.id END) AS actual_checker,
         COUNT(DISTINCT CASE WHEN e.id IS NOT NULL AND LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('tl','team leader') THEN e.id END) AS actual_tl,
-        COUNT(DISTINCT CASE WHEN e.id IS NOT NULL
-            AND (COALESCE(e.billing_type,'')='Management Resource' OR LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('mr','management resource'))
-            AND (u.role='training_manager' OR e.status<>'Training') THEN e.id END) AS actual_management_resource
+        COUNT(DISTINCT CASE WHEN $managementResourceWhere THEN e.id END) AS actual_management_resource
     FROM users u
     INNER JOIN (
         SELECT DISTINCT tm.manager_id, mapping.process_id
@@ -194,8 +158,7 @@ $processSql = "
             ON ((COALESCE(emp.process_code,'')<>'' AND TRIM(emp.process_code)=TRIM(pm_scope.process_code))
                 OR (COALESCE(emp.process_code,'')='' AND LOWER(TRIM(COALESCE(emp.process_name,'')))=LOWER(TRIM(pm_scope.process_name))))
         WHERE emp.manager_id IS NOT NULL
-          AND emp.status NOT IN ('Left','Resigned','Absconding')
-          AND COALESCE(emp.exit_case,'Active')='Active'
+          AND $activeEmpWhere
     ) scope ON scope.manager_id=u.id
     INNER JOIN process_master p ON p.id=scope.process_id AND p.is_active=1
     LEFT JOIN (
@@ -210,11 +173,7 @@ $processSql = "
         ON e.manager_id=u.id
        AND ((COALESCE(e.process_code,'')<>'' AND TRIM(e.process_code)=TRIM(p.process_code))
             OR (COALESCE(e.process_code,'')='' AND LOWER(TRIM(COALESCE(e.process_name,'')))=LOWER(TRIM(p.process_name))))
-       AND e.status NOT IN ('Left','Resigned','Absconding','Long Leave','Asked to Leave','Terminated')
-       AND (
-           COALESCE(e.exit_case,'Active')='Active'
-           OR (e.status='Training' AND COALESCE(e.account_status,'Working')='Working')
-       )
+       AND $activeWhere
     WHERE u.role IN ('manager','training_manager') AND u.is_active=1
 ";
 $processParams = [];
@@ -241,13 +200,11 @@ $mpSql = "
            COALESCE(target.approved_tl,0) AS expected_tl,
            COALESCE(target.approved_mr,0) AS expected_mr,
            CASE WHEN target.manager_id IS NULL THEN 0 ELSE 1 END AS target_configured,
-           COUNT(DISTINCT CASE WHEN e.status='Working'
-               AND COALESCE(e.billing_type,'Billable')='Billable' THEN e.id END) AS actual_billable,
-           COUNT(DISTINCT CASE WHEN LOWER(TRIM(COALESCE(e.employee_role,'')))='maker' THEN e.id END) AS actual_maker,
-           COUNT(DISTINCT CASE WHEN LOWER(TRIM(COALESCE(e.employee_role,'')))='checker' THEN e.id END) AS actual_checker,
-           COUNT(DISTINCT CASE WHEN LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('tl','team leader') THEN e.id END) AS actual_tl,
-           COUNT(DISTINCT CASE WHEN COALESCE(e.billing_type,'')='Management Resource'
-               OR LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('mr','management resource') THEN e.id END) AS actual_mr
+           COUNT(DISTINCT CASE WHEN $billableWhere THEN e.id END) AS actual_billable,
+           COUNT(DISTINCT CASE WHEN $billableWhere AND LOWER(TRIM(COALESCE(e.employee_role,'')))='maker' THEN e.id END) AS actual_maker,
+           COUNT(DISTINCT CASE WHEN $billableWhere AND LOWER(TRIM(COALESCE(e.employee_role,'')))='checker' THEN e.id END) AS actual_checker,
+           COUNT(DISTINCT CASE WHEN $billableWhere AND LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('tl','team leader') THEN e.id END) AS actual_tl,
+           COUNT(DISTINCT CASE WHEN $managementResourceWhere THEN e.id END) AS actual_mr
     FROM users u
     INNER JOIN (
         SELECT DISTINCT tm.manager_id, mapping.process_id
@@ -261,8 +218,7 @@ $mpSql = "
             ON ((COALESCE(emp.process_code,'')<>'' AND TRIM(emp.process_code)=TRIM(pm_scope.process_code))
                 OR (COALESCE(emp.process_code,'')='' AND LOWER(TRIM(COALESCE(emp.process_name,'')))=LOWER(TRIM(pm_scope.process_name))))
         WHERE emp.manager_id IS NOT NULL
-          AND emp.status NOT IN ('Left','Resigned','Absconding')
-          AND COALESCE(emp.exit_case,'Active')='Active'
+          AND $activeEmpWhere
     ) scope ON scope.manager_id=u.id
     INNER JOIN process_master p ON p.id=scope.process_id AND p.is_active=1
     LEFT JOIN manager_process_resource_targets target
@@ -271,11 +227,7 @@ $mpSql = "
        ON e.manager_id=u.id
        AND ((COALESCE(e.process_code,'')<>'' AND TRIM(e.process_code)=TRIM(p.process_code))
             OR (COALESCE(e.process_code,'')='' AND LOWER(TRIM(COALESCE(e.process_name,'')))=LOWER(TRIM(p.process_name))))
-       AND e.status NOT IN ('Left','Resigned','Absconding','Long Leave','Asked to Leave','Terminated')
-       AND (
-           COALESCE(e.exit_case,'Active')='Active'
-           OR (e.status='Training' AND COALESCE(e.account_status,'Working')='Working')
-       )
+       AND $activeWhere
     WHERE u.role='manager' AND u.is_active=1
 ";
 $mpParams=[];

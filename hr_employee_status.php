@@ -89,6 +89,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $ack->execute([$movementId, (int)$user['id']]);
             $pdo->commit();
             $msg = 'Employee process change marked as updated.';
+            if (
+                !empty($_SERVER['HTTP_X_REQUESTED_WITH']) &&
+                strtolower((string) $_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest'
+            ) {
+                header('Content-Type: application/json; charset=utf-8');
+                echo json_encode([
+                    'ok' => true,
+                    'message' => $msg,
+                    'movement_id' => $movementId,
+                    'acknowledged_at' => date('Y-m-d H:i:s'),
+                ]);
+                exit;
+            }
         } elseif ($action === 'rehire_training') {
             if ($employee['status'] !== 'Left' || ($employee['account_status'] ?? '') !== 'Left') {
                 throw new RuntimeException('Only employees in the Left register can be rehired.');
@@ -136,6 +149,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($pdo->inTransaction()) $pdo->rollBack();
         $msg = $e instanceof RuntimeException ? $e->getMessage() : 'Unable to update employee status. ' . $e->getMessage();
         $kind = 'danger';
+        if (
+            !empty($_SERVER['HTTP_X_REQUESTED_WITH']) &&
+            strtolower((string) $_SERVER['HTTP_X_REQUESTED_WITH']) === 'xmlhttprequest'
+        ) {
+            http_response_code(400);
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['ok' => false, 'message' => $msg]);
+            exit;
+        }
     }
 }
 
@@ -159,6 +181,18 @@ $leftRows = $pdo->query("
     LEFT JOIN users actor ON actor.id=h.changed_by
     WHERE EXISTS (SELECT 1 FROM employee_exit_history hx WHERE hx.employee_id=e.id AND hx.new_status='Left')
     ORDER BY h.changed_at DESC,e.name
+")->fetchAll(PDO::FETCH_ASSOC);
+
+// Complete Keka acknowledgement history across all HR users.
+$kekaAcknowledgementHistory = $pdo->query("
+    SELECT a.movement_id,a.acknowledged_at,
+           e.emp_code,e.name AS employee_name,
+           u.name AS acknowledged_by,u.email AS acknowledged_by_email
+    FROM hr_process_change_acknowledgements a
+    INNER JOIN hr_process_change_notifications n ON n.movement_id=a.movement_id
+    LEFT JOIN employees e ON e.id=n.employee_id
+    LEFT JOIN users u ON u.id=a.hr_user_id
+    ORDER BY a.acknowledged_at DESC,a.movement_id DESC
 ")->fetchAll(PDO::FETCH_ASSOC);
 
 $processChangeRows = $pdo->prepare("
@@ -230,11 +264,62 @@ layout_header('Exit & Leave Management');
     </table></div>
 </div>
 
+<div class="content-card mt-4" id="kekaAcknowledgementHistory">
+  <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+    <div>
+      <h5 class="section-heading mb-1">Keka Acknowledgement History</h5>
+      <p class="text-muted small mb-0">Shows which HR user acknowledged each approved process change and when.</p>
+    </div>
+    <span class="badge bg-secondary" id="kekaHistoryCount"><?= count($kekaAcknowledgementHistory) ?> Records</span>
+  </div>
+  <div class="row g-2 mb-3">
+    <div class="col-md-6">
+      <input type="search" class="form-control" id="kekaHistorySearch" placeholder="Search employee, code, movement ID, HR name or email">
+    </div>
+    <div class="col-md-4">
+      <select class="form-select" id="kekaHistoryHrFilter">
+        <option value="">All HR Users</option>
+        <?php
+          $historyHrUsers = [];
+          foreach ($kekaAcknowledgementHistory as $historyRow) {
+              $hrKey = (string)($historyRow['acknowledged_by_email'] ?? $historyRow['acknowledged_by'] ?? '');
+              if ($hrKey !== '') $historyHrUsers[$hrKey] = (string)($historyRow['acknowledged_by'] ?? 'Unknown HR') . (!empty($historyRow['acknowledged_by_email']) ? ' (' . $historyRow['acknowledged_by_email'] . ')' : '');
+          }
+          asort($historyHrUsers, SORT_NATURAL | SORT_FLAG_CASE);
+          foreach ($historyHrUsers as $hrValue => $hrLabel):
+        ?>
+          <option value="<?= e($hrValue) ?>"><?= e($hrLabel) ?></option>
+        <?php endforeach; ?>
+      </select>
+    </div>
+  </div>
+  <div class="table-responsive">
+    <table class="table table-hover align-middle" id="kekaHistoryTable">
+      <thead><tr><th>Employee</th><th>Employee Code</th><th>Movement ID</th><th>Acknowledged By</th><th>HR Email</th><th>Acknowledged At</th></tr></thead>
+      <tbody>
+      <?php if (!$kekaAcknowledgementHistory): ?>
+        <tr class="js-keka-history-empty"><td colspan="6" class="text-center text-muted py-4">No Keka acknowledgements recorded yet.</td></tr>
+      <?php else: foreach ($kekaAcknowledgementHistory as $historyRow): ?>
+        <tr data-hr-filter="<?= e((string)($historyRow['acknowledged_by_email'] ?? $historyRow['acknowledged_by'] ?? '')) ?>">
+          <td><?= e($historyRow['employee_name'] ?? 'Employee record unavailable') ?></td>
+          <td><?= e($historyRow['emp_code'] ?? '—') ?></td>
+          <td><?= (int)$historyRow['movement_id'] ?></td>
+          <td><?= e($historyRow['acknowledged_by'] ?? 'Unknown HR user') ?></td>
+          <td><?= e($historyRow['acknowledged_by_email'] ?? '—') ?></td>
+          <td><?= e($historyRow['acknowledged_at']) ?></td>
+        </tr>
+      <?php endforeach; endif; ?>
+      <tr id="kekaHistoryNoMatch" style="display:none"><td colspan="6" class="text-center text-muted py-4">No matching acknowledgement records found.</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
 <?php if ($processChangeRows): ?>
 <div class="modal fade" id="hrProcessChangeModal" tabindex="-1" aria-hidden="true">
   <div class="modal-dialog modal-xl modal-dialog-scrollable"><div class="modal-content">
     <div class="modal-header">
-      <h5 class="modal-title">Recently Approved Process Changes <span class="badge bg-info text-dark"><?= count($processChangeRows) ?></span></h5>
+      <h5 class="modal-title">Recently Approved Process Changes <span class="badge bg-info text-dark" id="hrProcessChangeCount"><?= count($processChangeRows) ?></span></h5>
       <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
     </div>
     <div class="modal-body">
@@ -249,10 +334,11 @@ layout_header('Exit & Leave Management');
             <td><strong><?= e(($newSnap['process_name'] ?? '—') . (!empty($newSnap['process_code']) ? ' / '.$newSnap['process_code'] : '')) ?></strong></td>
             <td><?= e($n['final_decision_at'] ?? $n['movement_date'] ?? '—') ?></td>
             <td><?= e($n['final_approver_name'] ?? '—') ?></td>
-            <td><form method="post" class="m-0"><?= csrf_field() ?>
+            <td><form method="post" class="m-0 js-ack-process-change"><?= csrf_field() ?>
               <input type="hidden" name="action" value="ack_process_change">
               <input type="hidden" name="movement_id" value="<?= (int)$n['movement_id'] ?>">
               <button type="submit" class="btn btn-sm btn-success">Mark Updated in Keka</button>
+              <div class="small text-danger mt-1 js-ack-error" aria-live="polite"></div>
             </form></td>
           </tr>
         <?php endforeach; ?>
@@ -371,6 +457,77 @@ async function checkForNewProcessApprovals() {
     }
 }
 window.setInterval(checkForNewProcessApprovals, 15000);
+// Acknowledge one process-change item without reloading the entire HR page.
+document.querySelectorAll('.js-ack-process-change').forEach(form => {
+    form.addEventListener('submit', async event => {
+        event.preventDefault();
+        const button = form.querySelector('button[type="submit"]');
+        const errorBox = form.querySelector('.js-ack-error');
+        const row = form.closest('tr');
+        if (!button || !row) return;
+
+        button.disabled = true;
+        button.textContent = 'Saving...';
+        errorBox.textContent = '';
+
+        try {
+            const response = await fetch(window.location.href, {
+                method: 'POST',
+                body: new FormData(form),
+                credentials: 'same-origin',
+                headers: { 'X-Requested-With': 'XMLHttpRequest' }
+            });
+            const result = await response.json();
+            if (!response.ok || !result.ok) {
+                throw new Error(result.message || 'Unable to save acknowledgement.');
+            }
+
+            row.remove();
+
+            const tbody = document.querySelector('#hrProcessChangeModal tbody');
+            const remainingRows = tbody ? tbody.querySelectorAll('tr[data-movement-id]').length : 0;
+            const countBadge = document.getElementById('hrProcessChangeCount');
+            if (countBadge) countBadge.textContent = String(remainingRows);
+
+            if (remainingRows === 0) {
+                const modalEl = document.getElementById('hrProcessChangeModal');
+                if (modalEl && window.bootstrap && window.bootstrap.Modal) {
+                    window.bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+                } else if (modalEl) {
+                    modalEl.remove();
+                    document.querySelectorAll('.modal-backdrop').forEach(backdrop => backdrop.remove());
+                    document.body.classList.remove('modal-open');
+                }
+            }
+        } catch (error) {
+            button.disabled = false;
+            button.textContent = 'Mark Updated in Keka';
+            errorBox.textContent = error.message || 'Unable to save acknowledgement.';
+        }
+    });
+});
+
+// Client-side search and HR-user filter for the acknowledgement audit table.
+const kekaHistorySearch = document.getElementById('kekaHistorySearch');
+const kekaHistoryHrFilter = document.getElementById('kekaHistoryHrFilter');
+function filterKekaAcknowledgementHistory() {
+    const query = (kekaHistorySearch?.value || '').trim().toLowerCase();
+    const hrFilter = (kekaHistoryHrFilter?.value || '').toLowerCase();
+    const rows = Array.from(document.querySelectorAll('#kekaHistoryTable tbody tr[data-hr-filter]'));
+    let visible = 0;
+    rows.forEach(row => {
+        const matchesText = !query || row.textContent.toLowerCase().includes(query);
+        const matchesHr = !hrFilter || (row.dataset.hrFilter || '').toLowerCase() === hrFilter;
+        const show = matchesText && matchesHr;
+        row.style.display = show ? '' : 'none';
+        if (show) visible++;
+    });
+    const noMatch = document.getElementById('kekaHistoryNoMatch');
+    if (noMatch) noMatch.style.display = visible === 0 ? '' : 'none';
+}
+kekaHistorySearch?.addEventListener('input', filterKekaAcknowledgementHistory);
+kekaHistoryHrFilter?.addEventListener('change', filterKekaAcknowledgementHistory);
+
 const rehireTls = <?= json_encode($trainingTls, JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT) ?>;
 document.querySelectorAll('.js-category').forEach(function(category){
     const form=category.closest('form'), subWrap=form.querySelector('.js-subcategory-wrap'), reasonWrap=form.querySelector('.js-reason-wrap'), dateWrap=form.querySelector('.js-date-wrap');
