@@ -218,23 +218,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($reason === 'Bench' && !in_array($resourceRole, ['Maker', 'Checker', 'All'], true))
                 throw new RuntimeException('Select Maker, Checker or All for Bench.');
 
-            // Enforce Maker / Checker eligibility on the server as well as in the dropdown.
-            // Maker: joined within the last 12 months. Checker: joined more than 12 months ago.
+            // Resource Required filters by the employee's actual Maker / Checker role only.
+            // DOJ / movement eligibility is for dashboard filtering and must not block movement.
             if ($employee && in_array($resourceRole, ['Maker', 'Checker'], true)) {
                 $employeeRole = trim((string) ($employee['employee_role'] ?? ''));
-                $doj = trim((string) ($employee['doj'] ?? ''));
-                $makerCutoff = (new DateTimeImmutable('today'))->modify('-12 months')->format('Y-m-d');
                 if (strcasecmp($employeeRole, $resourceRole) !== 0) {
                     throw new RuntimeException('Selected employee does not match the required ' . $resourceRole . ' role.');
-                }
-                if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $doj)) {
-                    throw new RuntimeException('Selected employee has no valid Date of Joining; choose All or update the employee record.');
-                }
-                if ($resourceRole === 'Maker' && $doj < $makerCutoff) {
-                    throw new RuntimeException('Maker selection is limited to employees who joined within the last 12 months.');
-                }
-                if ($resourceRole === 'Checker' && $doj >= $makerCutoff) {
-                    throw new RuntimeException('Checker selection is limited to employees who joined more than 12 months ago.');
                 }
             }
 
@@ -557,8 +546,7 @@ layout_header('Employee Movement');
                 <option>Maker</option>
                 <option>Checker</option>
                 <option>All</option>
-            </select><small class="text-muted" id="resourceRoleHint">Maker: DOJ within 12 months · Checker: DOJ more
-                than 12 months · All: every available employee</small></div>
+            </select><small class="text-muted" id="resourceRoleHint">Maker: all Maker employees · Checker: all Checker employees · All: every available employee</small></div>
         <div class="col-md-4" id="employeeWrap" style="display:none"><label class="form-label">Available
                 Employee</label><select class="form-select" name="employee_id" id="employee">
                 <option value="">Select Employee</option>
@@ -786,15 +774,15 @@ layout_header('Employee Movement');
             if (role === 'training_manager') list = list.filter(e => String(e.process_name || '').toLowerCase() === 'training' || String(e.status || '').toLowerCase() === 'training');
             if (role === 'manager' && !sourceProcess.value) list = [];
 
-            // Use the server's local-date cutoff so the 12-month boundary is consistent.
-            const makerCutoff = <?= json_encode((new DateTimeImmutable('today'))->modify('-12 months')->format('Y-m-d')) ?>;
+            // Maker / Checker selection filters only by actual employee role.
+            // DOJ and movement eligibility are dashboard filters, not movement restrictions.
             const selectedResource = resourceRole.value;
             if (['Replacement', 'Bench'].includes(r) && selectedResource === 'Maker') {
-                list = list.filter(e => String(e.employee_role || '').toLowerCase() === 'maker' && /^\d{4}-\d{2}-\d{2}$/.test(String(e.doj || '')) && String(e.doj) >= makerCutoff);
+                list = list.filter(e => String(e.employee_role || '').toLowerCase() === 'maker');
             } else if (['Replacement', 'Bench'].includes(r) && selectedResource === 'Checker') {
-                list = list.filter(e => String(e.employee_role || '').toLowerCase() === 'checker' && /^\d{4}-\d{2}-\d{2}$/.test(String(e.doj || '')) && String(e.doj) < makerCutoff);
+                list = list.filter(e => String(e.employee_role || '').toLowerCase() === 'checker');
             }
-            // All deliberately keeps every available employee under the selected Manager / TL.
+            // All keeps every available employee under the selected Manager / TL.
             setOptions(employee, list.map(e => ({ id: e.id, label: `${e.emp_code} - ${e.name} | ${e.employee_role || ''} | DOJ: ${e.doj || 'Not set'} | ${e.status || ''}` })), 'Select Employee', 'label');
             $('employeeWrap').style.display = tl ? 'block' : 'none';
             employee.required = true;
