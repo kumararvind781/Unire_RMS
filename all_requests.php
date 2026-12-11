@@ -1,6 +1,18 @@
 <?php
 require __DIR__ . '/includes/bootstrap.php';
-roles(['admin', 'super_admin', 'approver']);
+require_login();
+
+$currentAllRequestsUser = current_user();
+$currentAllRequestsRole = (string)($currentAllRequestsUser['role'] ?? '');
+$allRequestsPermissionStmt = $pdo->prepare("SELECT can_final_approve FROM users WHERE id = ?");
+$allRequestsPermissionStmt->execute([(int)($currentAllRequestsUser['id'] ?? 0)]);
+$allRequestsCanFinalApprove = (int)$allRequestsPermissionStmt->fetchColumn() === 1;
+
+if (!in_array($currentAllRequestsRole, ['admin', 'super_admin', 'approver'], true)
+    && !$allRequestsCanFinalApprove) {
+    http_response_code(403);
+    exit('You are not authorized to access All Requests.');
+}
 
 /*
  * All Requests combines BOTH request sources:

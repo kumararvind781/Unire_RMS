@@ -7,6 +7,9 @@ require_login();
 $user = current_user();
 $role = $user['role'] ?? '';
 $userId = (int)($user['id'] ?? 0);
+$canFinalApproveStmt = $pdo->prepare("SELECT can_final_approve FROM users WHERE id = ?");
+$canFinalApproveStmt->execute([$userId]);
+$canFinalApprove = (int)$canFinalApproveStmt->fetchColumn() === 1;
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf();
@@ -192,7 +195,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     } elseif (
         $r['status'] === 'pending_final' &&
-        in_array($role, ['approver', 'admin', 'super_admin'], true)
+        (in_array($role, ['approver', 'admin', 'super_admin'], true) || $canFinalApprove)
     ) {
         $st = $action === 'approve' ? 'approved' : 'rejected';
         $pdo->prepare("

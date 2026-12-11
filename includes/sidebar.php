@@ -34,6 +34,18 @@ $sidebarLinks = [
 $pendingRequestCount = 0;
 $finalApprovalCount = 0;
 $sidebarUserId = (int) ($layoutUser['id'] ?? 0);
+$sidebarCanFinalApprove = false;
+global $pdo;
+try {
+    if ($sidebarUserId > 0 && isset($pdo) && $pdo instanceof PDO) {
+        $sidebarApprovalStmt = $pdo->prepare("SELECT can_final_approve FROM users WHERE id = ?");
+        $sidebarApprovalStmt->execute([$sidebarUserId]);
+        $sidebarCanFinalApprove = (int)$sidebarApprovalStmt->fetchColumn() === 1;
+    }
+} catch (Throwable $e) {
+    $sidebarCanFinalApprove = false;
+}
+
 
 try {
     global $pdo;
@@ -168,6 +180,12 @@ $sidebarMaxItem = $sidebarMaxItemByRole[$sidebarRole] ?? 0;
 $sidebarAllowedItems = ($sidebarRole === 'approver')
     ? [1, 2, 4, 9, 10]
     : range(1, $sidebarMaxItem);
+
+// A Manager with Final Approval permission keeps Manager tabs and additionally
+// receives company-wide All Requests and Final Approval tabs.
+if ($sidebarCanFinalApprove && $sidebarRole === 'manager') {
+    $sidebarAllowedItems = array_values(array_unique(array_merge($sidebarAllowedItems, [9, 10])));
+}
 
 echo '<aside class="app-sidebar">';
 echo '<div class="sidebar-caption">WORKSPACE</div>';
