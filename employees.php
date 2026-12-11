@@ -22,14 +22,8 @@ function employee_page_movement_eligibility(
 
 $effectiveBillingSql = app_effective_billing_type_sql('e', 'u');
 $sql = "SELECT e.*,u.name AS manager_name,{$effectiveBillingSql} AS effective_billing_type FROM employees e LEFT JOIN users u ON u.id=e.manager_id WHERE 1=1";
-// Movement eligibility list: include Makers and the special Checker-in-Training group only.
-$sql .= " AND (
-    LOWER(TRIM(COALESCE(e.employee_role, ''))) = 'maker'
-    OR (
-        LOWER(TRIM(COALESCE(e.employee_role, ''))) = 'checker'
-        AND LOWER(TRIM(COALESCE(e.status, ''))) = 'training'
-    )
-)";
+// All Employees directory: do not restrict records by employee_role.
+// Changing an employee's role must not hide the employee from this page.
 
 $args = [];
 // A Manager's active directory contains only Working and Bench employees.
