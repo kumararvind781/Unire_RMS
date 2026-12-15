@@ -6,6 +6,8 @@ if (current_user()) {
 }
 
 $error = '';
+$resetSuccess = !empty($_SESSION['rms_reset_success']) ? (string)$_SESSION['rms_reset_success'] : '';
+unset($_SESSION['rms_reset_success']);
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf();
@@ -66,6 +68,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <p>Manage your people, processes and workplace resources.</p>
                 </div>
 
+                <?php if ($resetSuccess): ?>
+                    <div class="alert alert-success login-error" role="status"><?= e($resetSuccess) ?></div>
+                <?php endif; ?>
                 <?php if ($error): ?>
                     <div class="alert alert-danger login-error" role="alert"><?= e($error) ?></div>
                 <?php endif; ?>
@@ -102,6 +107,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6l6 6-6 6"/></svg>
                     </button>
                 </form>
+
+                <div class="text-center mt-3">
+                    <a href="reset_password.php" class="small text-decoration-none">Forgot Super Admin password?</a>
+                </div>
 
                 <div class="login-security">
                     <span class="security-check">✓</span>

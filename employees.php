@@ -100,7 +100,7 @@ if($filterManager>0){$prSql.=' AND manager_id=?';$prArgs[]=$filterManager;}
 if($filterTl!==''){$prSql.=' AND tl_name=?';$prArgs[]=$filterTl;}
 $prSql.=' ORDER BY process_name';$prStmt=$pdo->prepare($prSql);$prStmt->execute($prArgs);$filterProcesses=$prStmt->fetchAll(PDO::FETCH_COLUMN);
 
-$canMove = in_array($role, ['manager', 'training_manager', 'admin', 'super_admin', 'approver'], true);
+$canMove = in_array($role, ['manager', 'training_manager', 'admin', 'super_admin', 'approver', 'hr'], true);
 $canEditAny = in_array($role, ['admin', 'super_admin', 'hr'], true);
 
 layout_header('All Employees');
@@ -442,9 +442,12 @@ layout_header('All Employees');
             const reason = document.getElementById('qmReason');
             function toggle() {
                 const r = reason.value, down = ['Downsize', 'Suspension'].includes(r), replacement = ['Replacement', 'Bench'].includes(r);
-                document.querySelectorAll('.qm-dest-operational').forEach(x => x.style.display = (!down ? 'block' : 'none'));
+                const managerSelectRequired = quickMoveData.role !== 'manager';
+                document.querySelectorAll('.qm-dest-operational').forEach(x => x.style.display = (!down && !managerSelectRequired ? 'block' : 'none'));
                 document.querySelectorAll('.qm-dest-training').forEach(x => x.style.display = (down && quickMoveData.role !== 'training_manager' ? 'block' : 'none'));
-                document.querySelectorAll('.qm-dest-manager').forEach(x => x.style.display = (down && quickMoveData.role === 'training_manager' ? 'block' : 'none'));
+                // Non-Manager users choose the destination Manager first, then that Manager's TL and Process.
+                // Training Manager also uses this chain when moving a Training employee to operations.
+                document.querySelectorAll('.qm-dest-manager').forEach(x => x.style.display = ((!down && managerSelectRequired) || (down && quickMoveData.role === 'training_manager') ? 'block' : 'none'));
                 // Bench and Replacement both require allocation details.
                 document.querySelectorAll('.qm-replacement-extra').forEach(x => x.style.display = replacement ? 'block' : 'none');
                 const allocationHeading = document.querySelector('#quickMoveModal .qm-replacement-extra h6');
@@ -454,17 +457,18 @@ layout_header('All Employees');
                 document.getElementById('qmTargetTl').required = !down; document.getElementById('qmTargetProcess').required = !down;
                 document.getElementById('qmTrainingManager').required = down && quickMoveData.role !== 'training_manager';
                 document.getElementById('qmTrainingTl').required = down && quickMoveData.role !== 'training_manager';
-                document.getElementById('qmDestinationManager').required = down && quickMoveData.role === 'training_manager';
-                document.getElementById('qmDestinationTl').required = down && quickMoveData.role === 'training_manager';
-                document.getElementById('qmDestinationProcess').required = down && quickMoveData.role === 'training_manager';
+                document.getElementById('qmDestinationManager').required = (!down && managerSelectRequired) || (down && quickMoveData.role === 'training_manager');
+                document.getElementById('qmDestinationTl').required = (!down && managerSelectRequired) || (down && quickMoveData.role === 'training_manager');
+                document.getElementById('qmDestinationProcess').required = (!down && managerSelectRequired) || (down && quickMoveData.role === 'training_manager');
                 // Disable hidden duplicate destination controls so PHP receives only the active branch values.
                 document.getElementById('qmTargetTl').disabled = down;
                 document.getElementById('qmTargetProcess').disabled = down;
                 document.getElementById('qmTrainingManager').disabled = !(down && quickMoveData.role !== 'training_manager');
                 document.getElementById('qmTrainingTl').disabled = !(down && quickMoveData.role !== 'training_manager');
-                document.getElementById('qmDestinationManager').disabled = !(down && quickMoveData.role === 'training_manager');
-                document.getElementById('qmDestinationTl').disabled = !(down && quickMoveData.role === 'training_manager');
-                document.getElementById('qmDestinationProcess').disabled = !(down && quickMoveData.role === 'training_manager');
+                const useDestinationManager = (!down && managerSelectRequired) || (down && quickMoveData.role === 'training_manager');
+                document.getElementById('qmDestinationManager').disabled = !useDestinationManager;
+                document.getElementById('qmDestinationTl').disabled = !useDestinationManager;
+                document.getElementById('qmDestinationProcess').disabled = !useDestinationManager;
             }
             // Replacement / Bench destination belongs to the logged-in/requesting Manager,
             // not the employee's source Manager. Show only that requester's TLs.
@@ -472,10 +476,14 @@ layout_header('All Employees');
             const targetProcess = document.getElementById('qmTargetProcess');
             const destinationTl = document.getElementById('qmDestinationTl');
             const destinationProcess = document.getElementById('qmDestinationProcess');
-            const destinationManagerId = (quickMoveData.role === 'manager' || quickMoveData.role === 'training_manager')
-                ? quickMoveData.userId : Number(e.manager_id);
-            const requesterTls = quickMoveData.tls.filter(t => Number(t.manager_id) === Number(destinationManagerId));
+            const destinationManagerId = quickMoveData.role === 'manager' ? quickMoveData.userId : 0;
+            const requesterTls = destinationManagerId
+                ? quickMoveData.tls.filter(t => Number(t.manager_id) === Number(destinationManagerId))
+                : [];
             qmSet(targetTl, requesterTls, 'TL');
+            document.getElementById('qmDestinationManager').value = '';
+            document.getElementById('qmDestinationTl').innerHTML = '<option value="">Select TL</option>';
+            document.getElementById('qmDestinationProcess').innerHTML = '<option value="">Select Process</option>';
 
             // Keep the employee's current TL only if it also belongs to the requester.
             const matchingCurrentTl = requesterTls.find(t => Number(t.id) === Number(e.source_tl_id));

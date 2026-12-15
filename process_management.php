@@ -109,13 +109,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $pdo->beginTransaction();
             $exists=$pdo->prepare("SELECT id FROM users WHERE id=? AND role='manager' AND is_active=1");
-            $billableCountStmt=$pdo->prepare("
-                SELECT COUNT(DISTINCT e.id)
-                FROM employees e
-                INNER JOIN users u ON u.id=e.manager_id AND u.role='manager' AND u.is_active=1
-                WHERE e.manager_id=?
-                  AND $activeWhere
-                  AND $billableWhere
+            // Bench percentage is based on configured Approved Total, not actual Billable headcount.
+            $approvedTotalStmt=$pdo->prepare("
+                SELECT COALESCE(SUM(approved_maker + approved_checker + approved_tl),0)
+                FROM manager_process_resource_targets
+                WHERE manager_id=?
             ");
             $save=$pdo->prepare("
                 INSERT INTO manager_bench_targets (manager_id,bench_target,bench_percentage,updated_by)
@@ -135,13 +133,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $mid=(int)$managerId;
                 $exists->execute([$mid]);
                 if (!$exists->fetchColumn()) throw new RuntimeException('A selected Manager is no longer active. Refresh and try again.');
-                $billableCountStmt->execute([$mid]);
-                $billableCount=(int)$billableCountStmt->fetchColumn();
-                $approvedBench=(int)round($billableCount*$percentage/100,0,PHP_ROUND_HALF_UP);
+                $approvedTotalStmt->execute([$mid]);
+                $approvedTotal=(int)$approvedTotalStmt->fetchColumn();
+                $approvedBench=(int)ceil($approvedTotal*$percentage/100);
                 $save->execute([$mid,$approvedBench,$percentage,(int)$user['id']]);
             }
             $pdo->commit();
-            $msg='Manager-wise Bench percentages saved. Approved Bench counts are calculated automatically from Billable resources.';
+            $msg='Manager-wise Bench percentages saved. Approved Bench counts are calculated automatically from the Manager-wise Approved Total.';
             $kind='success';
         }
     } catch (Throwable $e) {
@@ -174,23 +172,21 @@ $benchRows=$pdo->query("
     WHERE u.role='manager' AND u.is_active=1 ORDER BY u.name
 ")->fetchAll(PDO::FETCH_ASSOC);
 
-$benchBillableStmt=$pdo->query("
-    SELECT e.manager_id,COUNT(DISTINCT e.id) AS billable_count
-    FROM employees e
-    JOIN users u ON u.id=e.manager_id AND u.role='manager' AND u.is_active=1
-    WHERE $activeWhere
-      AND $billableWhere
-    GROUP BY e.manager_id
+$benchApprovedTotalStmt=$pdo->query("
+    SELECT t.manager_id,COALESCE(SUM(t.approved_maker + t.approved_checker + t.approved_tl),0) AS approved_total
+    FROM manager_process_resource_targets t
+    JOIN users u ON u.id=t.manager_id AND u.role='manager' AND u.is_active=1
+    GROUP BY t.manager_id
 ");
-$benchBillableMap=[];
-foreach ($benchBillableStmt->fetchAll(PDO::FETCH_ASSOC) as $bc) {
-    $benchBillableMap[(int)$bc['manager_id']]=(int)$bc['billable_count'];
+$benchApprovedTotalMap=[];
+foreach ($benchApprovedTotalStmt->fetchAll(PDO::FETCH_ASSOC) as $approvedRow) {
+    $benchApprovedTotalMap[(int)$approvedRow['manager_id']]=(int)$approvedRow['approved_total'];
 }
 foreach ($benchRows as &$benchRow) {
-    $billableCount=$benchBillableMap[(int)$benchRow['id']] ?? 0;
+    $approvedTotal=$benchApprovedTotalMap[(int)$benchRow['id']] ?? 0;
     $percentage=(float)$benchRow['bench_percentage'];
-    $benchRow['billable_count']=$billableCount;
-    $benchRow['approved_bench_count']=(int)round($billableCount*$percentage/100,0,PHP_ROUND_HALF_UP);
+    $benchRow['approved_total']=$approvedTotal;
+    $benchRow['approved_bench_count']=(int)ceil($approvedTotal*$percentage/100);
 }
 unset($benchRow);
 
@@ -378,18 +374,18 @@ layout_header('Process Management');
 
 <div class="content-card">
     <h5 class="section-heading">Manager-wise Approved Bench Count</h5>
-    <p class="small text-muted">Approved Bench count is calculated from the Manager's active Billable employees. Actual Bench count includes every active Non-Billable employee under that Manager (including employees whose status is Bench). Management Resource employees are counted separately.</p>
+    <p class="small text-muted">Approved Bench count is calculated from the Manager's configured Approved Maker + Checker + TL total across all Processes; MR is excluded from the Bench calculation. Actual Bench counts active Non-Billable employees only; MR employees are excluded.</p>
     <form method="post">
         <?= csrf_field() ?><input type="hidden" name="action" value="save_manager_bench">
         <div class="table-responsive">
             <table class="table table-hover align-middle table-sortable">
-                <thead><tr><th>Manager</th><th>Active Billable Resources</th><th style="width:180px">Approved Bench %</th><th>Approved Bench</th><th>Actual Bench (Non-Billable)</th><th>Difference</th></tr></thead>
+                <thead><tr><th>Manager</th><th>Approved Total (Excl. MR)</th><th style="width:180px">Approved Bench %</th><th>Approved Bench</th><th>Actual Bench (Non-Billable)</th><th>Difference</th></tr></thead>
                 <tbody>
                 <?php foreach ($benchRows as $m): ?>
                     <tr>
                         <td><?= e($m['name']) ?></td>
-                        <td><?= (int)$m['billable_count'] ?></td>
-                        <td><div class="input-group"><input class="form-control js-bench-percent" type="number" min="0" max="100" step="0.01" name="bench_percentage[<?= (int)$m['id'] ?>]" value="<?= e(number_format((float)$m['bench_percentage'],2,'.','')) ?>" data-billable="<?= (int)$m['billable_count'] ?>" required><span class="input-group-text">%</span></div></td>
+                        <td><?= (int)$m['approved_total'] ?></td>
+                        <td><div class="input-group"><input class="form-control js-bench-percent" type="number" min="0" max="100" step="0.01" name="bench_percentage[<?= (int)$m['id'] ?>]" value="<?= e(number_format((float)$m['bench_percentage'],2,'.','')) ?>" data-approved-total="<?= (int)$m['approved_total'] ?>" required><span class="input-group-text">%</span></div></td>
                         <td><strong class="js-bench-count"><?= (int)$m['approved_bench_count'] ?></strong></td>
                         <td><strong><?= (int)$m['actual_bench_count'] ?></strong></td>
                         <td>
@@ -426,9 +422,9 @@ document.querySelectorAll('.js-approved-part').forEach(function(input){
 
 document.querySelectorAll('.js-bench-percent').forEach(function(input){
     input.addEventListener('input', function(){
-        const billable=Number(input.dataset.billable||0);
+        const approvedTotal=Number(input.dataset.approvedTotal||0);
         const percent=Math.max(0,Math.min(100,Number(input.value||0)));
-        const count=Math.floor((billable*percent/100)+0.5);
+        const count=Math.ceil(approvedTotal*percent/100);
         const output=input.closest('tr').querySelector('.js-bench-count');
         if(output) output.textContent=String(count);
     });
