@@ -42,6 +42,13 @@ $nonBillableWhere = app_non_billable_employee_sql('e', 'u');
 $managementResourceWhere = app_management_resource_sql('e', 'u');
 $effectiveBillingSql = app_effective_billing_type_sql('e', 'u');
 
+$roleNorm = "LOWER(TRIM(COALESCE(e.employee_role,'')))";
+$designationNorm = "LOWER(TRIM(COALESCE(e.designation,'')))";
+$tlRoleCondition = "($roleNorm IN ('tl','team lead','team leader','handler') OR $designationNorm IN ('tl','team lead','team leader','handler'))";
+$checkerRoleCondition = "(NOT ($tlRoleCondition) AND ($roleNorm IN ('checker','executive') OR $designationNorm IN ('checker','executive')))";
+$makerRoleCondition = "(NOT ($tlRoleCondition) AND NOT ($checkerRoleCondition) AND $roleNorm='maker')";
+
+
 $total = (int)$pdo->query("SELECT COUNT(*) FROM employees e WHERE $activeWhere")->fetchColumn();
 
 $billable = (int)$pdo->query("
@@ -145,9 +152,9 @@ $processSql = "
         CASE WHEN target.manager_id IS NULL THEN 0 ELSE 1 END AS target_configured,
         COUNT(DISTINCT CASE WHEN $billableWhere THEN e.id END) AS actual_billable,
         COUNT(DISTINCT CASE WHEN $nonBillableWhere THEN e.id END) AS actual_non_billable,
-        COUNT(DISTINCT CASE WHEN e.id IS NOT NULL AND LOWER(TRIM(COALESCE(e.employee_role,'')))='maker' THEN e.id END) AS actual_maker,
-        COUNT(DISTINCT CASE WHEN e.id IS NOT NULL AND LOWER(TRIM(COALESCE(e.employee_role,'')))='checker' THEN e.id END) AS actual_checker,
-        COUNT(DISTINCT CASE WHEN e.id IS NOT NULL AND LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('tl','team leader') THEN e.id END) AS actual_tl,
+        COUNT(DISTINCT CASE WHEN $billableWhere AND $makerRoleCondition THEN e.id END) AS actual_maker,
+        COUNT(DISTINCT CASE WHEN $billableWhere AND $checkerRoleCondition THEN e.id END) AS actual_checker,
+        COUNT(DISTINCT CASE WHEN $billableWhere AND $tlRoleCondition THEN e.id END) AS actual_tl,
         COUNT(DISTINCT CASE WHEN $managementResourceWhere THEN e.id END) AS actual_management_resource
     FROM users u
     INNER JOIN (
@@ -205,9 +212,9 @@ $mpSql = "
            COALESCE(target.approved_mr,0) AS expected_mr,
            CASE WHEN target.manager_id IS NULL THEN 0 ELSE 1 END AS target_configured,
            COUNT(DISTINCT CASE WHEN $billableWhere THEN e.id END) AS actual_billable,
-           COUNT(DISTINCT CASE WHEN $billableWhere AND LOWER(TRIM(COALESCE(e.employee_role,'')))='maker' THEN e.id END) AS actual_maker,
-           COUNT(DISTINCT CASE WHEN $billableWhere AND LOWER(TRIM(COALESCE(e.employee_role,'')))='checker' THEN e.id END) AS actual_checker,
-           COUNT(DISTINCT CASE WHEN $billableWhere AND LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('tl','team leader') THEN e.id END) AS actual_tl,
+           COUNT(DISTINCT CASE WHEN $billableWhere AND $makerRoleCondition THEN e.id END) AS actual_maker,
+           COUNT(DISTINCT CASE WHEN $billableWhere AND $checkerRoleCondition THEN e.id END) AS actual_checker,
+           COUNT(DISTINCT CASE WHEN $billableWhere AND $tlRoleCondition THEN e.id END) AS actual_tl,
            COUNT(DISTINCT CASE WHEN $managementResourceWhere THEN e.id END) AS actual_mr
     FROM users u
     INNER JOIN (
@@ -247,12 +254,25 @@ $managerProcessRows=$mpStmt->fetchAll(PDO::FETCH_ASSOC);
 
 $processMismatches=[];
 foreach ($managerProcessRows as $p) {
-    if ((int)$p['target_configured'] === 1 && ((int)$p['actual_billable'] + (int)$p['actual_mr']) !== (int)$p['expected_billable']) {
+    $totalActual=(int)$p['actual_billable']+(int)$p['actual_mr'];
+    $totalDelta=$totalActual-(int)$p['expected_billable'];
+    $makerDelta=(int)$p['actual_maker']-(int)$p['expected_maker'];
+    $checkerDelta=(int)$p['actual_checker']-(int)$p['expected_checker'];
+    $tlDelta=(int)$p['actual_tl']-(int)$p['expected_tl'];
+    $mrDelta=(int)$p['actual_mr']-(int)$p['expected_mr'];
+    $breakdownMismatch=($makerDelta!==0 || $checkerDelta!==0 || $tlDelta!==0 || $mrDelta!==0);
+
+    if ((int)$p['target_configured'] === 1 && ($totalDelta!==0 || $breakdownMismatch)) {
+        $details=[];
+        foreach (['Maker'=>$makerDelta,'Checker / Executive'=>$checkerDelta,'TL'=>$tlDelta,'MR'=>$mrDelta] as $label=>$difference) {
+            if ($difference!==0) $details[]=$label.' '.($difference>0?'+':'').$difference;
+        }
         $processMismatches[]=[
             'label'=>$p['manager_name'].' — '.$p['process_name'],
             'expected'=>(int)$p['expected_billable'],
-            'actual'=>(int)$p['actual_billable']+(int)$p['actual_mr'],
-            'delta'=>(int)$p['actual_billable']+(int)$p['actual_mr']-(int)$p['expected_billable'],
+            'actual'=>$totalActual,
+            'delta'=>$totalDelta,
+            'breakdown_issue'=>implode(' | ',$details),
             'expected_breakdown'=>sprintf('%dM + %dC + %dTL + %dMR',(int)$p['expected_maker'],(int)$p['expected_checker'],(int)$p['expected_tl'],(int)$p['expected_mr']),
             'actual_breakdown'=>sprintf('%dM + %dC + %dTL + %dMR',(int)$p['actual_maker'],(int)$p['actual_checker'],(int)$p['actual_tl'],(int)$p['actual_mr']),
             'type'=>'Process'
@@ -327,9 +347,10 @@ require __DIR__ . '/includes/hr_process_change_notification.php';
                                 <td><strong><?= e($x['label']) ?></strong></td>
                                 <td class="mismatch-count-cell"><strong><?= (int)$x['expected'] ?></strong><?php if (!empty($x['expected_breakdown'])): ?><small class="mismatch-detail">(<?= e($x['expected_breakdown']) ?>)</small><?php endif; ?></td>
                                 <td class="mismatch-count-cell"><strong><?= (int)$x['actual'] ?></strong><?php if (!empty($x['actual_breakdown'])): ?><small class="mismatch-detail">(<?= e($x['actual_breakdown']) ?>)</small><?php endif; ?></td>
-                                <td class="<?= $x['delta'] > 0 ? 'text-danger' : 'text-warning' ?>">
-                                    <?= $x['delta'] > 0 ? '+' : '' ?><?= (int)$x['delta'] ?>
-                                    <?= $x['delta'] > 0 ? '(Excess)' : ($x['delta'] < 0 ? '(Short)' : '') ?>
+                                <td class="<?= ($x['delta'] ?? 0) > 0 ? 'text-danger' : 'text-warning' ?>">
+                                    <?= ($x['delta'] ?? 0) > 0 ? '+' : '' ?><?= (int)($x['delta'] ?? 0) ?>
+                                    <?= ($x['delta'] ?? 0) > 0 ? '(Excess)' : (($x['delta'] ?? 0) < 0 ? '(Short)' : '') ?>
+                                    <?php if (!empty($x['breakdown_issue'])): ?><small class="d-block text-danger"><?= e($x['breakdown_issue']) ?></small><?php endif; ?>
                                 </td>
                             </tr>
                         <?php endforeach; ?>
@@ -416,8 +437,15 @@ require __DIR__ . '/includes/hr_process_change_notification.php';
             <span class="badge bg-info text-dark"><?= count($processRows) ?> Processes</span>
         </summary>
         <div class="mt-3">
+    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+        <div class="small text-muted">Search by Manager name, Process name or Process code.</div>
+        <div style="min-width:260px;max-width:420px;width:100%">
+            <input type="search" id="processDashboardSearch" class="form-control form-control-sm"
+                   placeholder="Search Manager / Process..." autocomplete="off">
+        </div>
+    </div>
     <div class="table-responsive">
-        <table class="table table-sm table-hover align-middle table-sortable">
+        <table class="table table-sm table-hover align-middle table-sortable" id="processDashboardTable">
             <thead><tr><th>Manager</th><th>Process</th><th>TL Name</th><th>Approved Total</th><th>Actual Total</th><th>Actual Non-Billable</th><th>Match</th></tr></thead>
             <tbody>
             <?php foreach ($processRows as $p): ?>
@@ -429,9 +457,17 @@ require __DIR__ . '/includes/hr_process_change_notification.php';
                     $pbw=round(($actualTotal/$maxProcess)*100,2); $pnbw=round(($pnb/$maxProcess)*100,2);
                     $approvedBreakdown=sprintf('%dM + %dC + %dTL + %dMR',(int)$p['expected_maker'],(int)$p['expected_checker'],(int)$p['expected_tl'],(int)$p['expected_mr']);
                     $actualBreakdown=sprintf('%dM + %dC + %dTL + %dMR',(int)$p['actual_maker'],(int)$p['actual_checker'],(int)$p['actual_tl'],$pmr);
-                    $match=((int)$p['target_configured'] > 0 && $actualTotal===(int)$p['expected_billable']);
+                    $match=(
+                        (int)$p['target_configured'] > 0
+                        && $actualTotal===(int)$p['expected_billable']
+                        && (int)$p['actual_maker']===(int)$p['expected_maker']
+                        && (int)$p['actual_checker']===(int)$p['expected_checker']
+                        && (int)$p['actual_tl']===(int)$p['expected_tl']
+                        && $pmr===(int)$p['expected_mr']
+                    );
                 ?>
-                <tr>
+                <tr class="process-dashboard-data-row"
+                    data-process-search="<?= e(mb_strtolower(($p['manager_name'] ?? '').' '.$p['process_name'].' '.$p['process_code'])) ?>">
                     <td><?= e($p['manager_name'] ?? '—') ?></td>
                     <td><strong><?= e($p['process_name']) ?></strong><br><small class="text-muted"><?= e($p['process_code']) ?></small></td>
                     <td><?= e($p['tl_name']) ?></td>
@@ -452,7 +488,7 @@ require __DIR__ . '/includes/hr_process_change_notification.php';
                         <?php endif; ?>
                     </td>
                 </tr>
-                <tr><td colspan="7">
+                <tr class="process-dashboard-progress-row"><td colspan="7">
                     <div class="progress" style="height:14px">
                         <div class="progress-bar bg-success" style="width:<?= $pbw ?>%"></div>
                         <div class="progress-bar bg-warning" style="width:<?= $pnbw ?>%"></div>
@@ -499,4 +535,38 @@ require __DIR__ . '/includes/hr_process_change_notification.php';
     </details>
 </div>
 <?php endif; ?>
+<script>
+(function () {
+    const input = document.getElementById('processDashboardSearch');
+    const table = document.getElementById('processDashboardTable');
+    if (!input || !table) return;
+
+    const dataRows = Array.from(table.querySelectorAll('tbody tr.process-dashboard-data-row'));
+    input.addEventListener('input', function () {
+        const query = input.value.trim().toLocaleLowerCase();
+        let visible = 0;
+
+        dataRows.forEach(function (row) {
+            const haystack = (row.dataset.processSearch || '').toLocaleLowerCase();
+            const show = query === '' || haystack.includes(query);
+            row.hidden = !show;
+
+            const progressRow = row.nextElementSibling;
+            if (progressRow && progressRow.classList.contains('process-dashboard-progress-row')) {
+                progressRow.hidden = !show;
+            }
+            if (show) visible++;
+        });
+
+        let emptyRow = table.querySelector('tbody tr.process-dashboard-empty-row');
+        if (!emptyRow) {
+            emptyRow = document.createElement('tr');
+            emptyRow.className = 'process-dashboard-empty-row';
+            emptyRow.innerHTML = '<td colspan="7" class="text-center text-muted py-3">No matching Manager or Process found.</td>';
+            table.querySelector('tbody').appendChild(emptyRow);
+        }
+        emptyRow.hidden = visible !== 0;
+    });
+})();
+</script>
 <?php layout_footer(); ?>

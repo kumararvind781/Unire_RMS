@@ -92,6 +92,7 @@ foreach ($rows as $eligibilityRow) {
 $quickTls = $pdo->query("SELECT id,tl_name,manager_id FROM tl_master WHERE is_active=1 ORDER BY tl_name")->fetchAll(PDO::FETCH_ASSOC);
 $quickProcesses = $pdo->query("SELECT p.id,p.process_name,p.process_code,m.tl_id FROM process_master p JOIN tl_process_mapping m ON m.process_id=p.id WHERE p.is_active=1 ORDER BY p.process_name")->fetchAll(PDO::FETCH_ASSOC);
 $quickTrainingManagers = $pdo->query("SELECT id,name FROM users WHERE role='training_manager' AND is_active=1 ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
+$quickTrainingManagerIds = array_map('intval', array_column($quickTrainingManagers, 'id'));
 $quickManagers = $pdo->query("SELECT id,name FROM users WHERE role='manager' AND is_active=1 ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
 $quickFloors = $pdo->query("SELECT id,floor_code FROM floor_master WHERE is_active=1 ORDER BY floor_code")->fetchAll(PDO::FETCH_ASSOC);
 $quickBlocks = $pdo->query("SELECT id,floor_id,block_code FROM floor_blocks WHERE is_active=1 ORDER BY block_code")->fetchAll(PDO::FETCH_ASSOC);
@@ -286,12 +287,16 @@ layout_header('All Employees');
                                 $sourceTlStmt->execute([(int) $r['manager_id'], (string) $r['tl_name']]);
                                 $quickSourceTlId = (int) ($sourceTlStmt->fetchColumn() ?: 0);
                                 $quickSourceProcessId = 0;
-                                if ($quickSourceTlId && strcasecmp((string) ($r['process_name'] ?? ''), 'Training') !== 0) {
+                                $isTrainingManagerSource = in_array((int) $r['manager_id'], $quickTrainingManagerIds, true);
+                                // Training Manager ownership is identified by manager + TL.
+                                // Employees may already show an operational process in their profile;
+                                // the movement endpoint expects source_process_id=0 for this source type.
+                                if ($quickSourceTlId && !$isTrainingManagerSource && strcasecmp((string) ($r['process_name'] ?? ''), 'Training') !== 0) {
                                     $sourceProcessStmt = $pdo->prepare("SELECT p.id FROM process_master p JOIN tl_process_mapping m ON m.process_id=p.id WHERE m.tl_id=? AND p.process_name=? AND p.is_active=1 LIMIT 1");
                                     $sourceProcessStmt->execute([$quickSourceTlId, (string) $r['process_name']]);
                                     $quickSourceProcessId = (int) ($sourceProcessStmt->fetchColumn() ?: 0);
                                 }
-                                $moveData = ['id' => (int) $r['id'], 'name' => (string) $r['name'], 'emp_code' => (string) $r['emp_code'], 'manager_id' => (int) $r['manager_id'], 'manager_name' => (string) ($r['manager_name'] ?? ''), 'tl_name' => (string) ($r['tl_name'] ?? ''), 'source_tl_id' => $quickSourceTlId, 'source_process_id' => $quickSourceProcessId, 'process_name' => (string) ($r['process_name'] ?? ''), 'employee_role' => (string) ($r['employee_role'] ?? ''), 'status' => (string) ($r['status'] ?? ''), 'training_source' => ((int) $r['manager_id'] === $userId && $role === 'training_manager')];
+                                $moveData = ['id' => (int) $r['id'], 'name' => (string) $r['name'], 'emp_code' => (string) $r['emp_code'], 'manager_id' => (int) $r['manager_id'], 'manager_name' => (string) ($r['manager_name'] ?? ''), 'tl_name' => (string) ($r['tl_name'] ?? ''), 'source_tl_id' => $quickSourceTlId, 'source_process_id' => $quickSourceProcessId, 'process_name' => (string) ($r['process_name'] ?? ''), 'employee_role' => (string) ($r['employee_role'] ?? ''), 'status' => (string) ($r['status'] ?? ''), 'training_source' => $isTrainingManagerSource];
                                 ?><button type="button" class="btn btn-sm btn-primary js-quick-move"
                                     data-employee="<?= e(json_encode($moveData, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)) ?>">Move</button><?php endif; ?>
                         </td>
@@ -474,28 +479,34 @@ layout_header('All Employees');
                 const r = reason.value, down = ['Downsize', 'Suspension'].includes(r), replacement = ['Replacement', 'Bench'].includes(r);
                 const managerSelectRequired = quickMoveData.role !== 'manager';
                 document.querySelectorAll('.qm-dest-operational').forEach(x => x.style.display = (!down && !managerSelectRequired ? 'block' : 'none'));
-                document.querySelectorAll('.qm-dest-training').forEach(x => x.style.display = (down && quickMoveData.role !== 'training_manager' ? 'block' : 'none'));
-                // Non-Manager users choose the destination Manager first, then that Manager's TL and Process.
-                // Training Manager also uses this chain when moving a Training employee to operations.
-                document.querySelectorAll('.qm-dest-manager').forEach(x => x.style.display = ((!down && managerSelectRequired) || (down && quickMoveData.role === 'training_manager') ? 'block' : 'none'));
+                // For Downsize/Suspension, the destination depends on the employee's source team:
+                // operational employee -> Training Manager; Training Manager employee -> operational Manager.
+                document.querySelectorAll('.qm-dest-training').forEach(x => x.style.display = (down && !e.training_source ? 'block' : 'none'));
+                document.querySelectorAll('.qm-dest-manager').forEach(x => x.style.display = ((!down && managerSelectRequired) || (down && e.training_source) ? 'block' : 'none'));
                 // Bench and Replacement both require allocation details.
                 document.querySelectorAll('.qm-replacement-extra').forEach(x => x.style.display = replacement ? 'block' : 'none');
                 const allocationHeading = document.querySelector('#quickMoveModal .qm-replacement-extra h6');
                 if (allocationHeading) {
                     allocationHeading.textContent = r === 'Bench' ? 'Bench Allocation Details' : 'Replacement Allocation Details';
                 }
-                document.getElementById('qmTargetTl').required = !down; document.getElementById('qmTargetProcess').required = !down;
-                document.getElementById('qmTrainingManager').required = down && quickMoveData.role !== 'training_manager';
-                document.getElementById('qmTrainingTl').required = down && quickMoveData.role !== 'training_manager';
-                document.getElementById('qmDestinationManager').required = (!down && managerSelectRequired) || (down && quickMoveData.role === 'training_manager');
-                document.getElementById('qmDestinationTl').required = (!down && managerSelectRequired) || (down && quickMoveData.role === 'training_manager');
-                document.getElementById('qmDestinationProcess').required = (!down && managerSelectRequired) || (down && quickMoveData.role === 'training_manager');
-                // Disable hidden duplicate destination controls so PHP receives only the active branch values.
-                document.getElementById('qmTargetTl').disabled = down;
-                document.getElementById('qmTargetProcess').disabled = down;
-                document.getElementById('qmTrainingManager').disabled = !(down && quickMoveData.role !== 'training_manager');
-                document.getElementById('qmTrainingTl').disabled = !(down && quickMoveData.role !== 'training_manager');
-                const useDestinationManager = (!down && managerSelectRequired) || (down && quickMoveData.role === 'training_manager');
+                const useDestinationManager = (!down && managerSelectRequired) || (down && e.training_source);
+                const useRequesterTl = !down && !managerSelectRequired;
+
+                // Only controls in the visible destination branch may be required/enabled.
+                // Hidden required controls otherwise block the browser before AJAX is called.
+                document.getElementById('qmTargetTl').required = useRequesterTl;
+                document.getElementById('qmTargetProcess').required = useRequesterTl;
+                document.getElementById('qmDestinationManager').required = useDestinationManager;
+                document.getElementById('qmDestinationTl').required = useDestinationManager;
+                document.getElementById('qmDestinationProcess').required = useDestinationManager;
+                document.getElementById('qmTrainingManager').required = down && !e.training_source;
+                document.getElementById('qmTrainingTl').required = down && !e.training_source;
+
+                // Disable hidden duplicate destination controls so FormData sends one target_tl_id/process_id.
+                document.getElementById('qmTargetTl').disabled = !useRequesterTl;
+                document.getElementById('qmTargetProcess').disabled = !useRequesterTl;
+                document.getElementById('qmTrainingManager').disabled = !(down && !e.training_source);
+                document.getElementById('qmTrainingTl').disabled = !(down && !e.training_source);
                 document.getElementById('qmDestinationManager').disabled = !useDestinationManager;
                 document.getElementById('qmDestinationTl').disabled = !useDestinationManager;
                 document.getElementById('qmDestinationProcess').disabled = !useDestinationManager;

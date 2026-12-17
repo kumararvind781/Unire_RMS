@@ -11,6 +11,13 @@ $billableWhere = app_billable_employee_sql('e', 'u');
 $nonBillableWhere = app_non_billable_employee_sql('e', 'u');
 $managementResourceWhere = app_management_resource_sql('e', 'u');
 
+$roleNorm = "LOWER(TRIM(COALESCE(e.employee_role,'')))";
+$designationNorm = "LOWER(TRIM(COALESCE(e.designation,'')))";
+$tlRoleCondition = "($roleNorm IN ('tl','team lead','team leader','handler') OR $designationNorm IN ('tl','team lead','team leader','handler'))";
+$checkerRoleCondition = "(NOT ($tlRoleCondition) AND ($roleNorm IN ('checker','executive') OR $designationNorm IN ('checker','executive')))";
+$makerRoleCondition = "(NOT ($tlRoleCondition) AND NOT ($checkerRoleCondition) AND $roleNorm='maker')";
+
+
 // Store Approved Billable breakdown separately while retaining billable_target
 // as the automatically calculated combined total for existing reports.
 $targetColumns = [
@@ -213,9 +220,11 @@ unset($benchRow);
 $actualRowsStmt=$pdo->prepare("
     SELECT e.manager_id,p.id AS process_id,
         COUNT(DISTINCT CASE WHEN $billableWhere THEN e.id END) AS actual_billable,
-        COUNT(DISTINCT CASE WHEN $billableWhere AND LOWER(TRIM(COALESCE(e.employee_role,'')))='maker' THEN e.id END) AS actual_maker,
-        COUNT(DISTINCT CASE WHEN $billableWhere AND LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('checker','executive') THEN e.id END) AS actual_checker,
-        COUNT(DISTINCT CASE WHEN $billableWhere AND (LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('tl','team leader') OR LOWER(TRIM(COALESCE(e.designation,''))) IN ('tl','team lead','team leader')) THEN e.id END) AS actual_tl,
+        /* Same exclusive classification as index.php:
+           Team Lead first, then Checker / Executive, then Maker. */
+        COUNT(DISTINCT CASE WHEN $billableWhere AND $makerRoleCondition THEN e.id END) AS actual_maker,
+        COUNT(DISTINCT CASE WHEN $billableWhere AND $checkerRoleCondition THEN e.id END) AS actual_checker,
+        COUNT(DISTINCT CASE WHEN $billableWhere AND $tlRoleCondition THEN e.id END) AS actual_tl,
         COUNT(DISTINCT CASE WHEN $managementResourceWhere THEN e.id END) AS actual_management_resource,
         COUNT(DISTINCT CASE WHEN $nonBillableWhere THEN e.id END) AS actual_non_billable
     FROM employees e
@@ -336,6 +345,25 @@ layout_header('Process Management');
                         $actual=$actualMap[$mid][$pid] ?? ['billable'=>0,'maker'=>0,'checker'=>0,'tl'=>0,'non_billable'=>0,'management_resource'=>0];
                         $actualForComparison=$actual['billable']+$actual['management_resource'];
                         $delta=$actualForComparison-$approved;
+
+                        // Match must validate each resource category, not just the grand total.
+                        // Example: Approved 1 Maker + 1 Checker is NOT a match for 2 Makers.
+                        $makerDelta=(int)$actual['maker']-(int)$approvedParts['maker'];
+                        $checkerDelta=(int)$actual['checker']-(int)$approvedParts['checker'];
+                        $tlDelta=(int)$actual['tl']-(int)$approvedParts['tl'];
+                        $mrDelta=(int)$actual['management_resource']-(int)$approvedParts['mr'];
+                        $breakdownMatches=($makerDelta===0 && $checkerDelta===0 && $tlDelta===0 && $mrDelta===0);
+                        $breakdownIssues=[];
+                        foreach ([
+                            'Maker'=>$makerDelta,
+                            'Checker / Executive'=>$checkerDelta,
+                            'TL'=>$tlDelta,
+                            'MR'=>$mrDelta
+                        ] as $bucketLabel=>$bucketDelta) {
+                            if ($bucketDelta !== 0) {
+                                $breakdownIssues[]=$bucketLabel.' '.($bucketDelta>0?'+':'').$bucketDelta;
+                            }
+                        }
                         if (!$isConfigured && $actual['billable']===0 && $actual['non_billable']===0 && $actual['management_resource']===0) continue;
                     ?>
                     <tr class="pm-process-row">
@@ -360,7 +388,16 @@ layout_header('Process Management');
                         <td><?= (int)$actual['tl'] ?></td>
                         <td><?= (int)$actual['management_resource'] ?></td>
                         <td><?= (int)$actual['non_billable'] ?></td>
-                        <td><?php if (!$isConfigured): ?><span class="badge bg-secondary">Not Set</span><?php elseif ($delta===0): ?><span class="badge bg-success">Match</span><?php else: ?><span class="badge bg-danger"><?= $delta>0?'+':'' ?><?= $delta ?> <?= $delta<0?'Short':'Excess' ?></span><?php endif; ?></td>
+                        <td>
+                            <?php if (!$isConfigured): ?>
+                                <span class="badge bg-secondary">Not Set</span>
+                            <?php elseif ($breakdownMatches): ?>
+                                <span class="badge bg-success">Match</span>
+                            <?php else: ?>
+                                <span class="badge bg-danger">Mismatch</span>
+                                <div class="small text-danger mt-1"><?= e(implode(' | ', $breakdownIssues)) ?></div>
+                            <?php endif; ?>
+                        </td>
                     </tr>
                     <?php endforeach; ?>
                 <?php endforeach; ?>

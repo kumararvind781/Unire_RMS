@@ -165,7 +165,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $sourceTlId = (int) ($_POST['source_tl_id'] ?? 0);
         $sourceProcessId = (int) ($_POST['source_process_id'] ?? 0);
         $employeeId = (int) ($_POST['employee_id'] ?? 0);
-        $resourceRole = trim((string) ($_POST['resource_role'] ?? ''));
+        $resourceRoleRaw = trim((string) ($_POST['resource_role'] ?? ''));
+        $roleCategory = static function (string $value): string {
+            $value = strtolower(trim(preg_replace('/\\s+/', ' ', $value)));
+            if (in_array($value, ['maker'], true)) return 'Maker';
+            if (in_array($value, ['checker', 'executive', 'checker / executive', 'checker/executive'], true)) return 'Checker';
+            if (in_array($value, ['tl', 'team lead', 'team leader', 'handler'], true)) return 'TL';
+            return 'Other';
+        };
+        $resourceRoleCategory = $roleCategory($resourceRoleRaw);
+        // Quick Move sends the employee's saved role; map Executive to Checker and
+        // treat TL/Handler and other non-maker/checker roles as All for movement validation.
+        $resourceRole = in_array($resourceRoleCategory, ['Maker', 'Checker'], true)
+            ? $resourceRoleCategory
+            : 'All';
         $isReplacement = in_array($reason, ['Replacement', 'Bench'], true);
         // New resources are registered through the separate Add New Resource page.
         if ($employeeId < 1)
@@ -217,8 +230,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException('Employee does not belong to the selected source Manager and TL.');
             if ($sourceRole === 'manager' && $resourceRole !== 'All' && strcasecmp((string) $employee['process_name'], $sourceProcessName) !== 0)
                 throw new RuntimeException('Employee does not belong to the selected source Process.');
-            if ($sourceRole === 'training_manager' && strcasecmp((string) $employee['process_name'], 'Training') !== 0 && strcasecmp((string) $employee['status'], 'Training') !== 0)
-                throw new RuntimeException('Selected employee is not in the selected Training team.');
+            // Training Manager employees may already have an operational process/status.
+            // Their source ownership is validated above using manager_id and TL name,
+            // so do not incorrectly require process_name/status to equal "Training".
 
             if ($reason === 'Replacement' && !in_array($resourceRole, ['Maker', 'Checker', 'All'], true))
                 throw new RuntimeException('Select Maker, Checker or All under Resource Required.');
@@ -228,8 +242,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // Resource Required filters by the employee's actual Maker / Checker role only.
             // DOJ / movement eligibility is for dashboard filtering and must not block movement.
             if ($employee && in_array($resourceRole, ['Maker', 'Checker'], true)) {
-                $employeeRole = trim((string) ($employee['employee_role'] ?? ''));
-                if (strcasecmp($employeeRole, $resourceRole) !== 0) {
+                $actualEmployeeCategory = $roleCategory((string) ($employee['employee_role'] ?? ''));
+                if ($actualEmployeeCategory !== $resourceRole) {
                     throw new RuntimeException('Selected employee does not match the required ' . $resourceRole . ' role.');
                 }
             }
@@ -315,10 +329,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $sourceTlName = (string) $srcTl['tl_name'];
 
             if ($sourceRole === 'training_manager') {
-                // Training Manager's source team is the Training team.
-                if (strcasecmp((string) $employee['process_name'], 'Training') !== 0 && strcasecmp((string) $employee['status'], 'Training') !== 0) {
-                    throw new RuntimeException('Selected employee is not part of the Training Manager team.');
-                }
+                // Training Manager source membership is determined by manager_id and TL,
+                // not by process_name/status. Employees can have operational process names
+                // and Working status while still reporting to the Training Manager.
                 $sourceProcessId = 0;
                 $sourceProcessName = 'Training';
                 $targetManagerId = (int) ($_POST['target_manager_id'] ?? 0);
@@ -782,7 +795,9 @@ layout_header('Employee Movement');
             const r = reason.value, role = selectedSourceRole(), mid = Number(sourceManager.value), tl = tls.find(t => Number(t.id) === Number(sourceTl.value));
             let list = employees.filter(e => Number(e.manager_id) === mid && tl && String(e.tl_name || '').toLowerCase() === String(tl.tl_name).toLowerCase());
             if (role === 'manager' && sourceProcess.value && resourceRole.value !== 'All') { const p = processes.find(x => Number(x.id) === Number(sourceProcess.value)); list = list.filter(e => p && String(e.process_name || '').toLowerCase() === p.process_name.toLowerCase()); }
-            if (role === 'training_manager') list = list.filter(e => String(e.process_name || '').toLowerCase() === 'training' || String(e.status || '').toLowerCase() === 'training');
+            // For Training Managers, manager_id + selected TL already identify the source team.
+            // Do not filter by process_name/status: assigned employees may be Working in an
+            // operational process and must still be available for movement.
             if (role === 'manager' && !sourceProcess.value) list = [];
 
             // Maker / Checker selection filters only by actual employee role.
