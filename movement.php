@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 require __DIR__ . '/includes/bootstrap.php';
-roles(['manager', 'training_manager', 'admin', 'super_admin', 'approver']);
+roles(['manager', 'training_manager', 'admin', 'super_admin', 'approver', 'hr']);
 
 $user = current_user();
 $uid = (int) $user['id'];
@@ -139,7 +139,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!$moveDate || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $moveDate))
             throw new RuntimeException('Select a valid movement date.');
 
-        $requestManagerId = ($isManager || $isTrainingManager) ? $uid : (int) ($_POST['request_manager_id'] ?? 0);
+        // Quick Move from Employees page: Admin / HR / Super Admin select the
+        // destination Manager in the modal. Use that selected Manager as the
+        // request context when the legacy hidden request_manager_id is blank.
+        $postedRequestManagerId = (int) ($_POST['request_manager_id'] ?? 0);
+        if ($quickMode && !$postedRequestManagerId) {
+            $postedRequestManagerId = (int) ($_POST['target_manager_id'] ?? 0);
+        }
+        $requestManagerId = ($isManager || $isTrainingManager) ? $uid : $postedRequestManagerId;
         $requestRole = ($isManager || $isTrainingManager) ? $role : 'manager';
         $q = $pdo->prepare("SELECT id FROM users WHERE id=? AND role=? AND is_active=1");
         $q->execute([$requestManagerId, $requestRole]);
@@ -227,15 +234,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }
 
-            // Quick Move destination TL belongs to the requesting Manager,
-            // even when the selected employee currently belongs to another Manager.
-            $targetManagerId = $requestManagerId;
+            // Quick Move destination: Managers stay within their own team.
+            // HR/Admin/Super Admin/Approver/Training Manager select Manager -> TL -> Process.
+            $targetManagerId = ($quickMode && !$isManager) ? (int) ($_POST['target_manager_id'] ?? 0) : $requestManagerId;
+            $q = $pdo->prepare("SELECT id FROM users WHERE id=? AND role='manager' AND is_active=1");
+            $q->execute([$targetManagerId]);
+            if (!$q->fetchColumn())
+                throw new RuntimeException('Select a valid destination Manager.');
             $targetTlId = (int) ($_POST['target_tl_id'] ?? 0);
             $q = $pdo->prepare("SELECT tl_name FROM tl_master WHERE id=? AND manager_id=? AND is_active=1");
             $q->execute([$targetTlId, $targetManagerId]);
             $targetTlName = (string) ($q->fetchColumn() ?: '');
             if (!$targetTlName)
-                throw new RuntimeException('Select a destination TL under the Requesting Manager.');
+                throw new RuntimeException('Select a destination TL under the selected Manager.');
             $targetProcessId = (int) ($_POST['target_process_id'] ?? 0);
             $q = $pdo->prepare("SELECT p.process_name,p.process_code FROM process_master p JOIN tl_process_mapping x ON x.process_id=p.id WHERE p.id=? AND x.tl_id=? AND p.is_active=1");
             $q->execute([$targetProcessId, $targetTlId]);

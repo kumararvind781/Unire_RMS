@@ -68,13 +68,19 @@ $managerSql = "
         COUNT(CASE WHEN u.role='manager' AND $activeWhere AND $billableWhere THEN e.id END) AS billable,
         COUNT(CASE WHEN $activeWhere AND $nonBillableWhere THEN e.id END) AS non_billable,
         COUNT(CASE WHEN $activeWhere AND $managementResourceWhere THEN e.id END) AS management_resource,
-        COUNT(CASE WHEN u.role='manager' AND $activeWhere AND $nonBillableWhere THEN e.id END) AS actual_bench,
-        COALESCE(bt.bench_percentage,0) AS bench_percentage
+        COUNT(CASE WHEN u.role='manager' AND $activeWhere AND $nonBillableWhere AND NOT ($managementResourceWhere) THEN e.id END) AS actual_bench,
+        COALESCE(bt.bench_percentage,0) AS bench_percentage,
+        COALESCE(apt.approved_total,0) AS approved_total
     FROM users u
     LEFT JOIN employees e ON e.manager_id=u.id
     LEFT JOIN manager_bench_targets bt ON bt.manager_id=u.id
+    LEFT JOIN (
+        SELECT manager_id, SUM(approved_maker + approved_checker + approved_tl) AS approved_total
+        FROM manager_process_resource_targets
+        GROUP BY manager_id
+    ) apt ON apt.manager_id=u.id
     WHERE u.role IN ('manager','training_manager') AND u.is_active=1
-    GROUP BY u.id,u.name,u.role,bt.bench_percentage
+    GROUP BY u.id,u.name,u.role,bt.bench_percentage,apt.approved_total
     ORDER BY CASE WHEN u.role='manager' THEN 0 ELSE 1 END,u.name
 ";
 $managerParams = [];
@@ -90,13 +96,11 @@ $managerStmt = $pdo->prepare($managerSql);
 $managerStmt->execute($managerParams);
 $managers = $managerStmt->fetchAll(PDO::FETCH_ASSOC);
 
-// Calculate Approved Bench from the current Billable headcount, matching
-// process_management.php. Do not compare against a stale saved bench_target.
+// Match process_management.php: Approved Bench is based on approved Maker + Checker + TL.
+// Management Resources (MR) are excluded; use CEIL for fractional headcount.
 foreach ($managers as &$managerRow) {
-    $managerRow['bench_target'] = (int)round(
-        (int)$managerRow['billable'] * (float)$managerRow['bench_percentage'] / 100,
-        0,
-        PHP_ROUND_HALF_UP
+    $managerRow['bench_target'] = (int)ceil(
+        (int)$managerRow['approved_total'] * (float)$managerRow['bench_percentage'] / 100
     );
 }
 unset($managerRow);
@@ -243,7 +247,7 @@ $managerProcessRows=$mpStmt->fetchAll(PDO::FETCH_ASSOC);
 
 $processMismatches=[];
 foreach ($managerProcessRows as $p) {
-    if ((int)$p['target_configured'] === 1 && (int)$p['actual_billable'] !== (int)$p['expected_billable']) {
+    if ((int)$p['target_configured'] === 1 && ((int)$p['actual_billable'] + (int)$p['actual_mr']) !== (int)$p['expected_billable']) {
         $processMismatches[]=[
             'label'=>$p['manager_name'].' — '.$p['process_name'],
             'expected'=>(int)$p['expected_billable'],

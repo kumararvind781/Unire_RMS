@@ -6,7 +6,7 @@ $user = current_user();
 $msg = '';
 $kind = '';
 
-$activeWhere = app_active_employee_sql('e');
+$activeWhere = app_active_employee_sql('e') . "\n        AND LOWER(TRIM(COALESCE(e.status,''))) NOT IN ('resigned')\n        AND LOWER(TRIM(COALESCE(e.exit_case,''))) NOT IN ('resigned')";
 $billableWhere = app_billable_employee_sql('e', 'u');
 $nonBillableWhere = app_non_billable_employee_sql('e', 'u');
 $managementResourceWhere = app_management_resource_sql('e', 'u');
@@ -214,8 +214,8 @@ $actualRowsStmt=$pdo->prepare("
     SELECT e.manager_id,p.id AS process_id,
         COUNT(DISTINCT CASE WHEN $billableWhere THEN e.id END) AS actual_billable,
         COUNT(DISTINCT CASE WHEN $billableWhere AND LOWER(TRIM(COALESCE(e.employee_role,'')))='maker' THEN e.id END) AS actual_maker,
-        COUNT(DISTINCT CASE WHEN $billableWhere AND LOWER(TRIM(COALESCE(e.employee_role,'')))='checker' THEN e.id END) AS actual_checker,
-        COUNT(DISTINCT CASE WHEN $billableWhere AND LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('tl','team leader') THEN e.id END) AS actual_tl,
+        COUNT(DISTINCT CASE WHEN $billableWhere AND LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('checker','executive') THEN e.id END) AS actual_checker,
+        COUNT(DISTINCT CASE WHEN $billableWhere AND (LOWER(TRIM(COALESCE(e.employee_role,''))) IN ('tl','team leader') OR LOWER(TRIM(COALESCE(e.designation,''))) IN ('tl','team lead','team leader')) THEN e.id END) AS actual_tl,
         COUNT(DISTINCT CASE WHEN $managementResourceWhere THEN e.id END) AS actual_management_resource,
         COUNT(DISTINCT CASE WHEN $nonBillableWhere THEN e.id END) AS actual_non_billable
     FROM employees e
@@ -304,9 +304,9 @@ layout_header('Process Management');
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
         <div>
             <h5 class="section-heading mb-1">Manager / Process Resource Details</h5>
-            <p class="small text-muted mb-0">Management enters Approved Maker, Checker, TL and MR counts separately for each Manager and Process. Approved Total is calculated automatically. Non-Billable has no fixed Process target.</p>
+            <p class="small text-muted mb-0">Management enters Approved Maker, Checker / Executive, TL and MR counts separately for each Manager and Process. Approved Total is calculated automatically. Non-Billable has no fixed Process target.</p>
         </div>
-        <form method="get" class="d-flex flex-wrap gap-2">
+        <form method="get" action="process_management.php" class="d-flex flex-wrap gap-2">
             <select name="manager_id" class="form-select form-select-sm pm-filter" onchange="this.form.submit()">
                 <option value="0">All Managers</option>
                 <?php foreach ($managers as $m): ?><option value="<?= (int)$m['id'] ?>" <?= $filterManager===(int)$m['id']?'selected':'' ?>><?= e($m['name']) ?></option><?php endforeach; ?>
@@ -321,11 +321,11 @@ layout_header('Process Management');
         </form>
     </div>
 
-    <form method="post">
+    <form method="post" action="process_management.php?<?= e(http_build_query(['manager_id'=>$filterManager,'tl_name'=>$filterTl,'process_id'=>$filterProcess])) ?>">
         <?= csrf_field() ?><input type="hidden" name="action" value="save_manager_process_targets">
         <div class="table-responsive">
             <table class="table table-hover table-sm align-middle table-sortable pm-process-table">
-                <thead><tr><th>Manager</th><th>Process</th><th>Approved Breakdown</th><th>Approved Total</th><th>Actual Maker</th><th>Actual Checker</th><th>Actual TL</th><th>Actual MR</th><th>Actual Non-Billable</th><th>Difference</th></tr></thead>
+                <thead><tr><th>Manager</th><th>Process</th><th>Approved Breakdown</th><th>Approved Total</th><th>Actual Maker</th><th>Actual Checker / Executive</th><th>Actual TL</th><th>Actual MR</th><th>Actual Non-Billable</th><th>Difference</th></tr></thead>
                 <tbody>
                 <?php foreach ($managers as $m): if ($filterManager && $filterManager!==(int)$m['id']) continue; ?>
                     <?php foreach ($processes as $p): if ($filterProcess && $filterProcess!==(int)$p['id']) continue;
@@ -343,7 +343,7 @@ layout_header('Process Management');
                         <td><strong><?= e($p['process_name']) ?></strong><br><small class="text-muted"><?= e($p['process_code']) ?></small></td>
                         <td style="min-width:310px">
                             <div class="row g-1">
-                                <?php foreach (['maker'=>'Maker','checker'=>'Checker','tl'=>'TL','mr'=>'MR'] as $partKey=>$partLabel): ?>
+                                <?php foreach (['maker'=>'Maker','checker'=>'Checker / Executive','tl'=>'TL','mr'=>'MR'] as $partKey=>$partLabel): ?>
                                     <div class="col-6">
                                         <label class="form-label small mb-1"><?= $partLabel ?></label>
                                         <input class="form-control form-control-sm js-approved-part"
@@ -375,7 +375,7 @@ layout_header('Process Management');
 <div class="content-card">
     <h5 class="section-heading">Manager-wise Approved Bench Count</h5>
     <p class="small text-muted">Approved Bench count is calculated from the Manager's configured Approved Maker + Checker + TL total across all Processes; MR is excluded from the Bench calculation. Actual Bench counts active Non-Billable employees only; MR employees are excluded.</p>
-    <form method="post">
+    <form method="post" action="process_management.php?<?= e(http_build_query(['manager_id'=>$filterManager,'tl_name'=>$filterTl,'process_id'=>$filterProcess])) ?>">
         <?= csrf_field() ?><input type="hidden" name="action" value="save_manager_bench">
         <div class="table-responsive">
             <table class="table table-hover align-middle table-sortable">

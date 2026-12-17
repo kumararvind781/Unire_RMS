@@ -3,7 +3,7 @@ require __DIR__ . '/includes/bootstrap.php';
 require_login();
 
 $user = current_user();
-$role = (string) ($user['role'] ?? '');
+$role = strtolower(trim((string) ($user['role'] ?? '')));
 
 $userId = (int) ($user['id'] ?? 0);
 
@@ -30,7 +30,10 @@ $args = [];
 // Resigned employees are handed over to HR immediately and remain in HR history,
 // not in the Manager's team list or movement picker.
 if ($role === 'manager') {
-    $sql .= " AND e.status IN ('Working','Bench') AND COALESCE(e.exit_case,'Active')='Active'";
+    // Normalize status/exit_case so values such as 'Resigned ' or ' resigned'
+    // can never leak into the Manager's active directory.
+    $sql .= " AND LOWER(TRIM(COALESCE(e.status,''))) IN ('working','bench')
+              AND LOWER(TRIM(COALESCE(NULLIF(e.exit_case,''),'Active')))='active'";
 }
 // Managers and Training Managers may view employees across all teams.
 // Editing remains restricted below to the employee's own team.
@@ -38,15 +41,17 @@ $filterManager = (int)($_GET['manager_id'] ?? 0);
 $filterTl = trim((string)($_GET['tl_name'] ?? ''));
 $filterProcess = trim((string)($_GET['process_name'] ?? ''));
 $filterBilling = trim((string)($_GET['billing_type'] ?? ''));
+$filterEmployeeRole = trim((string)($_GET['employee_role'] ?? ''));
 $filterEligibility = trim((string)($_GET['eligibility'] ?? ''));
 if (!in_array($filterEligibility, ['', 'High', 'Medium', 'Low'], true)) $filterEligibility = '';
 $sort = (string)($_GET['sort'] ?? 'manager_name');
 $dir = strtoupper((string)($_GET['dir'] ?? 'ASC')) === 'DESC' ? 'DESC' : 'ASC';
-$sortMap = ['name'=>'e.name','emp_code'=>'e.emp_code','doj'=>'e.doj','manager_name'=>'u.name','tl_name'=>'e.tl_name','designation'=>'e.designation','department'=>'e.department','process_name'=>'e.process_name','status'=>'e.status','billing_type'=>'effective_billing_type'];
+$sortMap = ['name'=>'e.name','emp_code'=>'e.emp_code','doj'=>'e.doj','manager_name'=>'u.name','tl_name'=>'e.tl_name','designation'=>'e.designation','employee_role'=>'e.employee_role','department'=>'e.department','process_name'=>'e.process_name','status'=>'e.status','billing_type'=>'effective_billing_type'];
 if (!isset($sortMap[$sort])) $sort='manager_name';
 if ($filterManager > 0) { $sql .= " AND e.manager_id=?"; $args[]=$filterManager; }
 if ($filterTl !== '') { $sql .= " AND e.tl_name=?"; $args[]=$filterTl; }
 if ($filterProcess !== '') { $sql .= " AND e.process_name=?"; $args[]=$filterProcess; }
+if ($filterEmployeeRole !== '') { $sql .= " AND e.employee_role=?"; $args[]=$filterEmployeeRole; }
 if (!empty($_GET['q'])) {
     $term = '%' . trim((string)$_GET['q']) . '%';
     $sql .= " AND (e.name LIKE ? OR e.emp_code LIKE ? OR e.process_name LIKE ? OR e.process_code LIKE ? OR e.tl_name LIKE ? OR u.name LIKE ?)";
@@ -92,6 +97,7 @@ $quickFloors = $pdo->query("SELECT id,floor_code FROM floor_master WHERE is_acti
 $quickBlocks = $pdo->query("SELECT id,floor_id,block_code FROM floor_blocks WHERE is_active=1 ORDER BY block_code")->fetchAll(PDO::FETCH_ASSOC);
 
 $filterManagers = $pdo->query("SELECT id,name FROM users WHERE role IN ('manager','training_manager') AND is_active=1 ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
+$filterEmployeeRoles = $pdo->query("SELECT DISTINCT employee_role FROM employees WHERE employee_role IS NOT NULL AND TRIM(employee_role)<>'' ORDER BY employee_role")->fetchAll(PDO::FETCH_COLUMN);
 $tlSql="SELECT DISTINCT tl_name FROM employees WHERE tl_name IS NOT NULL AND TRIM(tl_name)<>''"; $tlArgs=[];
 if($filterManager>0){$tlSql.=' AND manager_id=?';$tlArgs[]=$filterManager;}
 $tlSql.=' ORDER BY tl_name';$tlStmt=$pdo->prepare($tlSql);$tlStmt->execute($tlArgs);$filterTls=$tlStmt->fetchAll(PDO::FETCH_COLUMN);
@@ -138,6 +144,9 @@ layout_header('All Employees');
     }
     .eligibility-conditions li { margin-bottom: 5px; }
     .eligibility-conditions li:last-child { margin-bottom: 0; }
+    /* Resigned history is highlighted for Admin, HR and Super Admin only. */
+    .employee-resigned-row > td { background-color: #fde8e8 !important; }
+    .employee-resigned-row:hover > td { background-color: #fbd5d5 !important; }
 </style>
 
 <div class="eligibility-summary">
@@ -193,6 +202,7 @@ layout_header('All Employees');
         <div class="col-lg-2"><select class="form-select" name="manager_id"><option value="">All Managers</option><?php foreach($filterManagers as $fm): ?><option value="<?= (int)$fm['id'] ?>" <?= $filterManager===(int)$fm['id']?'selected':'' ?>><?= e($fm['name']) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-2"><select class="form-select" name="tl_name"><option value="">All TLs</option><?php foreach($filterTls as $ft): ?><option value="<?= e($ft) ?>" <?= $filterTl===$ft?'selected':'' ?>><?= e($ft) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-2"><select class="form-select" name="process_name"><option value="">All Processes</option><?php foreach($filterProcesses as $fp): ?><option value="<?= e($fp) ?>" <?= $filterProcess===$fp?'selected':'' ?>><?= e($fp) ?></option><?php endforeach; ?></select></div>
+        <div class="col-lg-2"><select class="form-select" name="employee_role"><option value="">All Roles</option><?php foreach($filterEmployeeRoles as $fr): ?><option value="<?= e($fr) ?>" <?= $filterEmployeeRole===$fr?'selected':'' ?>><?= e($fr) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-1"><select class="form-select" name="status"><option value="">All Status</option><?php foreach (['Training','Working','Resigned'] as $x): ?><option value="<?= e($x) ?>" <?= ($_GET['status'] ?? '') === $x ? 'selected' : '' ?>><?= e($x) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-1"><select class="form-select" name="billing_type"><option value="">All Billing</option><?php foreach(['Billable','Non-Billable','Management Resource'] as $bt): ?><option value="<?= e($bt) ?>" <?= $filterBilling===$bt?'selected':'' ?>><?= e($bt) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-1"><select class="form-select" name="eligibility"><option value="">Eligibility</option><?php foreach(['High','Medium','Low'] as $level): ?><option value="<?= e($level) ?>" <?= $filterEligibility===$level?'selected':'' ?>><?= e($level) ?></option><?php endforeach; ?></select></div>
@@ -210,6 +220,7 @@ layout_header('All Employees');
                     <th>Manager</th>
                     <th>TL</th>
                     <th>Designation</th>
+                    <th>Role</th>
                     <th>Department</th>
                     <th>Process / Code</th>
                     <th>Status</th>
@@ -220,6 +231,9 @@ layout_header('All Employees');
             </thead>
             <tbody>
                 <?php foreach ($rows as $r):
+                    $isResignedRecord = strtolower(trim((string)($r['status'] ?? ''))) === 'resigned'
+                        || strtolower(trim((string)($r['exit_case'] ?? ''))) === 'resigned';
+                    $showResignedHighlight = $isResignedRecord && in_array($role, ['admin', 'hr', 'super_admin'], true);
                     $isOwnTeam = (int) ($r['manager_id'] ?? 0) === $userId;
                     $canEdit = $canEditAny || (in_array($role, ['manager', 'training_manager'], true) && $isOwnTeam);
                     $viewData = [
@@ -244,13 +258,14 @@ layout_header('All Employees');
                         'Last Movement' => $r['last_movement_date'] ?? ''
                     ];
                     ?>
-                    <tr>
+                    <tr<?= $showResignedHighlight ? ' class="employee-resigned-row"' : '' ?>>
                         <td><strong><?= e($r['name']) ?></strong><br><small
                                 class="text-muted"><?= e($r['emp_code']) ?></small></td>
                         <td><?= e($r['doj'] ?? '') ?></td>
                         <td><?= e($r['manager_name'] ?? '—') ?></td>
                         <td><?= e($r['tl_name'] ?? '—') ?></td>
                         <td><?= e($r['designation'] ?? '') ?></td>
+                        <td><?= e($r['employee_role'] ?? '—') ?></td>
                         <td><?= e($r['department'] ?? '') ?></td>
                         <td><?= e($r['process_name'] ?? '') ?><br><small><?= e($r['process_code'] ?? '') ?></small></td>
                         <td><?= e($r['status'] ?? '') ?></td>
@@ -265,7 +280,7 @@ layout_header('All Employees');
                             <button type="button" class="btn btn-sm btn-outline-primary js-view-employee"
                                 data-details="<?= e(json_encode($viewData, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)) ?>">View</button>
                             <?php if ($canEdit): ?><a class="btn btn-sm btn-outline-secondary"
-                                    href="employee_form.php?id=<?= (int) $r['id'] ?>">Edit</a><?php endif; ?>
+                                    href="employee_form.php?id=<?= (int) $r['id'] ?>&amp;return_to=<?= rawurlencode($_SERVER['REQUEST_URI'] ?? 'employees.php') ?>">Edit</a><?php endif; ?>
                             <?php if ($canMove && !in_array((string) $r['status'], ['Left', 'Resigned', 'Absconding', 'Long Leave', 'Asked to Leave', 'Terminated'], true) && (string)($r['exit_case'] ?? 'Active') === 'Active'):
                                 $sourceTlStmt = $pdo->prepare("SELECT id FROM tl_master WHERE manager_id=? AND tl_name=? AND is_active=1 LIMIT 1");
                                 $sourceTlStmt->execute([(int) $r['manager_id'], (string) $r['tl_name']]);
@@ -385,7 +400,15 @@ layout_header('All Employees');
                                 <div class="col-md-4"><label class="form-label">Working Days</label><select
                                         class="form-select" name="working_days">
                                         <option value="5">5 Days (Mon-Fri)</option>
-                                    </select></div>
+                                        <option value="6">6 Days (Mon-Sat)</option>
+                                    </select>
+                                    <input type="hidden" name="working_day_list[]" value="Monday">
+                                    <input type="hidden" name="working_day_list[]" value="Tuesday">
+                                    <input type="hidden" name="working_day_list[]" value="Wednesday">
+                                    <input type="hidden" name="working_day_list[]" value="Thursday">
+                                    <input type="hidden" name="working_day_list[]" value="Friday">
+                                    <input type="hidden" name="working_day_list[]" value="Saturday">
+                                </div>
                                 <div class="col-md-4"><label class="form-label">Floor</label><select class="form-select"
                                         name="floor_id" id="qmFloor">
                                         <option value="">Select Floor</option><?php foreach ($quickFloors as $f): ?>
@@ -433,7 +456,14 @@ layout_header('All Employees');
     document.querySelectorAll('.js-quick-move').forEach(button => {
         button.addEventListener('click', () => {
             const e = JSON.parse(button.dataset.employee || '{}'); const form = document.getElementById('quickMoveForm'); form.reset(); document.getElementById('quickMoveSubmit').textContent = 'Send Request'; document.getElementById('quickMoveSubmit').disabled = false;
-            document.getElementById('qmEmployeeId').value = e.id; document.getElementById('qmRequestManager').value = (quickMoveData.role === 'manager' || quickMoveData.role === 'training_manager') ? quickMoveData.userId : e.manager_id; document.getElementById('qmSourceManager').value = e.manager_id;
+            document.getElementById('qmEmployeeId').value = e.id;
+            // Manager/Training Manager requests are submitted under the logged-in account.
+            // Admin/HR/Super Admin must use the destination Manager selected in this modal,
+            // not the employee's source Manager.
+            document.getElementById('qmRequestManager').value =
+                (quickMoveData.role === 'manager' || quickMoveData.role === 'training_manager')
+                    ? quickMoveData.userId : '';
+            document.getElementById('qmSourceManager').value = e.manager_id;
             document.getElementById('qmSourceTl').value = e.source_tl_id; document.getElementById('qmSourceProcess').value = e.source_process_id;
             document.getElementById('qmResourceRole').value = e.employee_role;
             document.getElementById('qmEmployeeName').textContent = e.emp_code + ' - ' + e.name;
@@ -512,16 +542,34 @@ layout_header('All Employees');
     const qmSet = (el, items, label) => { el.innerHTML = '<option value="">Select ' + label + '</option>'; items.forEach(x => el.add(new Option(x[label === 'Process' ? 'process_name' : 'tl_name'], x.id))); };
     function qmFillProcesses(tlId, selectId) { qmSet(document.getElementById(selectId), quickMoveData.processes.filter(p => Number(p.tl_id) === Number(tlId)), 'Process'); }
     document.getElementById('qmTargetTl').addEventListener('change', e => qmFillProcesses(e.target.value, 'qmTargetProcess'));
-    document.getElementById('qmDestinationManager').addEventListener('change', e => qmSet(document.getElementById('qmDestinationTl'), quickMoveData.tls.filter(t => Number(t.manager_id) === Number(e.target.value)), 'TL'));
+    document.getElementById('qmDestinationManager').addEventListener('change', e => {
+        qmSet(document.getElementById('qmDestinationTl'), quickMoveData.tls.filter(t => Number(t.manager_id) === Number(e.target.value)), 'TL');
+        // Keep the hidden requester context aligned with the selected destination manager.
+        if (quickMoveData.role !== 'manager' && quickMoveData.role !== 'training_manager') {
+            document.getElementById('qmRequestManager').value = e.target.value || '';
+        }
+    });
     document.getElementById('qmDestinationTl').addEventListener('change', e => qmFillProcesses(e.target.value, 'qmDestinationProcess'));
     document.getElementById('qmTrainingManager').addEventListener('change', e => qmSet(document.getElementById('qmTrainingTl'), quickMoveData.tls.filter(t => Number(t.manager_id) === Number(e.target.value)), 'Training TL'));
     document.getElementById('qmFloor').addEventListener('change', e => { const block = document.getElementById('qmBlock');[...block.options].forEach(o => { if (o.value) o.hidden = o.dataset.floor !== e.target.value; }); block.value = ''; });
     document.getElementById('quickMoveForm').addEventListener('submit', async e => {
         e.preventDefault(); const form = e.currentTarget, btn = document.getElementById('quickMoveSubmit'), msg = document.getElementById('quickMoveMessage');
+        // Last-second synchronization prevents a stale/blank request_manager_id from
+        // being sent when Admin/HR changes the destination Manager before submission.
+        if (quickMoveData.role !== 'manager' && quickMoveData.role !== 'training_manager') {
+            const selectedDestinationManager = document.getElementById('qmDestinationManager').value;
+            if (selectedDestinationManager) {
+                document.getElementById('qmRequestManager').value = selectedDestinationManager;
+            }
+        }
         btn.disabled = true; msg.innerHTML = '<div class="alert alert-info">Submitting request...</div>';
         try {
-            const response = await fetch('movement.php?quick=1', { method: 'POST', body: new FormData(form), credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' } }); const data = await response.json();
-            if (!data.ok) throw new Error(data.message || 'Request could not be submitted.');
+            const response = await fetch('movement.php?quick=1', { method: 'POST', body: new FormData(form), credentials: 'same-origin', headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+            const responseText = await response.text();
+            let data;
+            try { data = JSON.parse(responseText); }
+            catch (_) { throw new Error('Server did not return JSON (HTTP ' + response.status + '). Check movement.php for a PHP error or incorrect response.'); }
+            if (!response.ok || !data.ok) throw new Error(data.message || ('Request could not be submitted (HTTP ' + response.status + ').'));
             msg.innerHTML = '<div class="alert alert-success">' + data.message + '</div>'; btn.textContent = 'Submitted';
             setTimeout(() => { if (window.bootstrap) bootstrap.Modal.getOrCreateInstance(document.getElementById('quickMoveModal')).hide(); }, 1400);
         } catch (err) { msg.innerHTML = '<div class="alert alert-danger"></div>'; msg.firstChild.textContent = err.message; }

@@ -3,6 +3,22 @@ require __DIR__ . '/includes/bootstrap.php';
 require_login();
 
 $id = (int)($_GET['id'] ?? 0);
+// Preserve the exact employee-list URL (filters, search and sorting) across Edit/Save/Cancel.
+$returnTo = 'employees.php';
+$returnCandidate = trim((string)($_GET['return_to'] ?? ''));
+if ($returnCandidate !== '') {
+    $parsedReturn = parse_url($returnCandidate);
+    // Accept only a relative employees.php URL; never allow an external redirect.
+    if ($parsedReturn !== false
+        && empty($parsedReturn['scheme'])
+        && empty($parsedReturn['host'])
+        && empty($parsedReturn['user'])
+        && empty($parsedReturn['pass'])
+        && ltrim((string)($parsedReturn['path'] ?? ''), '/') === 'employees.php'
+    ) {
+        $returnTo = 'employees.php' . (!empty($parsedReturn['query']) ? '?' . $parsedReturn['query'] : '');
+    }
+}
 $row = [];
 
 if ($id) {
@@ -492,7 +508,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         audit($pdo, current_user()['id'], 'employee_created', $id, null, $data);
     }
 
-    redirect('employees.php');
+    redirect($returnTo);
     } catch (Throwable $e) {
         if ($e instanceof RuntimeException) {
             $msg = $e->getMessage();
@@ -640,6 +656,7 @@ layout_header($layoutTitle);
 <div class="content-card">
     <form method="post" class="row g-3 employee-form" autocomplete="off" id="employeeForm">
         <?= csrf_field() ?>
+        <input type="hidden" name="return_to" value="<?= e($returnTo) ?>">
 
         <div class="col-12"><h5 class="section-heading">Basic Information</h5></div>
 
@@ -873,7 +890,7 @@ layout_header($layoutTitle);
 
         <div class="col-12 d-flex gap-2 pt-2">
             <button class="btn btn-primary px-4" type="submit">Save Employee</button>
-            <a class="btn btn-light" href="employees.php">Cancel</a>
+            <a class="btn btn-light" href="<?= e($returnTo) ?>">Cancel</a>
         </div>
     </form>
 </div>
