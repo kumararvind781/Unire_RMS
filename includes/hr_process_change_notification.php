@@ -272,7 +272,7 @@ $csrfMarkup = function_exists('csrf_field') ? csrf_field() : '';
                 <?php endforeach; ?>
             </div>
             <div class="modal-footer">
-                <small class="text-muted me-auto">Acknowledging a notification closes it for your HR account only.</small>
+                <small class="text-muted me-auto">Close for now hides this popup only. Each HR user must acknowledge separately.</small>
                 <button type="button" class="btn btn-outline-secondary" id="hrProcessChangeCloseBtn">Close for now</button>
             </div>
         </div>

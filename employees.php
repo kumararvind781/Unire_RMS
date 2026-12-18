@@ -30,10 +30,19 @@ $args = [];
 // Resigned employees are handed over to HR immediately and remain in HR history,
 // not in the Manager's team list or movement picker.
 if ($role === 'manager') {
-    // Normalize status/exit_case so values such as 'Resigned ' or ' resigned'
-    // can never leak into the Manager's active directory.
-    $sql .= " AND LOWER(TRIM(COALESCE(e.status,''))) IN ('working','bench')
-              AND LOWER(TRIM(COALESCE(NULLIF(e.exit_case,''),'Active')))='active'";
+    // Managers see active Working/Bench resources plus Notice Period employees
+    // from their own team. Notice Period rows are pinned to the top below.
+    $sql .= " AND (
+                (
+                    LOWER(TRIM(COALESCE(e.status,''))) IN ('working','bench')
+                    AND LOWER(TRIM(COALESCE(NULLIF(e.exit_case,''),'Active')))='active'
+                )
+                OR (
+                    LOWER(TRIM(COALESCE(e.status,'')))='notice period'
+                    AND e.manager_id=?
+                )
+              )";
+    $args[] = $userId;
 }
 // Managers and Training Managers may view employees across all teams.
 // Editing remains restricted below to the employee's own team.
@@ -59,7 +68,17 @@ if (!empty($_GET['q'])) {
 }
 if (!empty($_GET['status'])) { $sql .= " AND e.status=?"; $args[]=(string)$_GET['status']; }
 if ($filterBilling !== '') { $sql .= " AND {$effectiveBillingSql}=?"; $args[]=$filterBilling; }
-$sql .= " ORDER BY {$sortMap[$sort]} {$dir},e.name ASC";
+// Notice Period employees always appear first. A Manager / Training Manager
+// sees their own Notice Period employees at the very top, followed by other
+// Notice Period employees (where visible), then the remaining directory.
+$sql .= " ORDER BY
+            CASE
+                WHEN LOWER(TRIM(COALESCE(e.status,'')))='notice period'
+                     AND e.manager_id={$userId} THEN 0
+                WHEN LOWER(TRIM(COALESCE(e.status,'')))='notice period' THEN 1
+                ELSE 2
+            END ASC,
+            {$sortMap[$sort]} {$dir},e.name ASC";
 $s = $pdo->prepare($sql);
 $s->execute($args);
 $rows = $s->fetchAll(PDO::FETCH_ASSOC);
@@ -145,6 +164,9 @@ layout_header('All Employees');
     }
     .eligibility-conditions li { margin-bottom: 5px; }
     .eligibility-conditions li:last-child { margin-bottom: 0; }
+    /* Notice Period is highlighted for every viewer; Resigned history remains HR/Admin-only. */
+    .employee-notice-period-row > td { background-color: #f8d7da !important; color: #842029; font-weight: 600; }
+    .employee-notice-period-row:hover > td { background-color: #f1bfc4 !important; }
     /* Resigned history is highlighted for Admin, HR and Super Admin only. */
     .employee-resigned-row > td { background-color: #fde8e8 !important; }
     .employee-resigned-row:hover > td { background-color: #fbd5d5 !important; }
@@ -204,7 +226,7 @@ layout_header('All Employees');
         <div class="col-lg-2"><select class="form-select" name="tl_name"><option value="">All TLs</option><?php foreach($filterTls as $ft): ?><option value="<?= e($ft) ?>" <?= $filterTl===$ft?'selected':'' ?>><?= e($ft) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-2"><select class="form-select" name="process_name"><option value="">All Processes</option><?php foreach($filterProcesses as $fp): ?><option value="<?= e($fp) ?>" <?= $filterProcess===$fp?'selected':'' ?>><?= e($fp) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-2"><select class="form-select" name="employee_role"><option value="">All Roles</option><?php foreach($filterEmployeeRoles as $fr): ?><option value="<?= e($fr) ?>" <?= $filterEmployeeRole===$fr?'selected':'' ?>><?= e($fr) ?></option><?php endforeach; ?></select></div>
-        <div class="col-lg-1"><select class="form-select" name="status"><option value="">All Status</option><?php foreach (['Training','Working','Resigned'] as $x): ?><option value="<?= e($x) ?>" <?= ($_GET['status'] ?? '') === $x ? 'selected' : '' ?>><?= e($x) ?></option><?php endforeach; ?></select></div>
+        <div class="col-lg-1"><select class="form-select" name="status"><option value="">All Status</option><?php foreach (['Notice Period','Training','Working','Resigned','Bench'] as $x): ?><option value="<?= e($x) ?>" <?= ($_GET['status'] ?? '') === $x ? 'selected' : '' ?>><?= e($x) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-1"><select class="form-select" name="billing_type"><option value="">All Billing</option><?php foreach(['Billable','Non-Billable','Management Resource'] as $bt): ?><option value="<?= e($bt) ?>" <?= $filterBilling===$bt?'selected':'' ?>><?= e($bt) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-1"><select class="form-select" name="eligibility"><option value="">Eligibility</option><?php foreach(['High','Medium','Low'] as $level): ?><option value="<?= e($level) ?>" <?= $filterEligibility===$level?'selected':'' ?>><?= e($level) ?></option><?php endforeach; ?></select></div>
         <div class="col-12 d-flex justify-content-end gap-2">
@@ -232,9 +254,14 @@ layout_header('All Employees');
             </thead>
             <tbody>
                 <?php foreach ($rows as $r):
-                    $isResignedRecord = strtolower(trim((string)($r['status'] ?? ''))) === 'resigned'
+                    $normalizedEmployeeStatus = strtolower(trim((string)($r['status'] ?? '')));
+                    $isNoticePeriodRecord = $normalizedEmployeeStatus === 'notice period';
+                    $isResignedRecord = $normalizedEmployeeStatus === 'resigned'
                         || strtolower(trim((string)($r['exit_case'] ?? ''))) === 'resigned';
                     $showResignedHighlight = $isResignedRecord && in_array($role, ['admin', 'hr', 'super_admin'], true);
+                    $employeeRowClass = $isNoticePeriodRecord
+                        ? 'employee-notice-period-row'
+                        : ($showResignedHighlight ? 'employee-resigned-row' : '');
                     $isOwnTeam = (int) ($r['manager_id'] ?? 0) === $userId;
                     $canEdit = $canEditAny || (in_array($role, ['manager', 'training_manager'], true) && $isOwnTeam);
                     $viewData = [
@@ -259,7 +286,7 @@ layout_header('All Employees');
                         'Last Movement' => $r['last_movement_date'] ?? ''
                     ];
                     ?>
-                    <tr<?= $showResignedHighlight ? ' class="employee-resigned-row"' : '' ?>>
+                    <tr<?= $employeeRowClass !== '' ? ' class="' . e($employeeRowClass) . '"' : '' ?>>
                         <td><strong><?= e($r['name']) ?></strong><br><small
                                 class="text-muted"><?= e($r['emp_code']) ?></small></td>
                         <td><?= e($r['doj'] ?? '') ?></td>

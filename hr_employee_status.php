@@ -16,7 +16,7 @@ $subcategories = ['Normal Resigned', 'Long Leave', 'Absconding', 'Terminated', '
 $msg = '';
 $kind = 'success';
 
-// Per-HR-user acknowledgement for successfully approved process changes.
+// Per-HR-user acknowledgement: each HR account has its own acknowledgement row.
 $pdo->exec("CREATE TABLE IF NOT EXISTS hr_process_change_notifications (
     movement_id BIGINT UNSIGNED NOT NULL PRIMARY KEY,
     employee_id INT UNSIGNED NOT NULL,
@@ -320,7 +320,7 @@ layout_header('Exit & Leave Management');
   <div class="modal-dialog modal-xl modal-dialog-scrollable"><div class="modal-content">
     <div class="modal-header">
       <h5 class="modal-title">Recently Approved Process Changes <span class="badge bg-info text-dark" id="hrProcessChangeCount"><?= count($processChangeRows) ?></span></h5>
-      <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      <button type="button" class="btn-close js-close-process-change" aria-label="Close for now"></button>
     </div>
     <div class="modal-body">
       <p class="small text-muted">These employees have been moved to a different process after Final Approval. Click Update after HR has updated the employee details in Keka. Each HR user acknowledges these items separately.</p>
@@ -344,7 +344,7 @@ layout_header('Exit & Leave Management');
         <?php endforeach; ?>
         </tbody></table></div>
     </div>
-    <div class="modal-footer"><small class="text-muted me-auto">The popup closes automatically when all listed employees are acknowledged.</small><button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Close</button></div>
+    <div class="modal-footer"><small class="text-muted me-auto">The popup closes automatically when all listed employees are acknowledged.</small><button type="button" class="btn btn-outline-secondary js-close-process-change">Close for now</button></div>
   </div></div>
 </div>
 <?php endif; ?>
@@ -395,6 +395,25 @@ function showProcessChangeModal() {
 
 document.addEventListener('DOMContentLoaded', showProcessChangeModal, { once: true });
 window.addEventListener('load', showProcessChangeModal, { once: true });
+
+// Close for now only hides the modal. It does NOT acknowledge the notification.
+// It will be shown again on this HR user's next login; each HR user acknowledges independently.
+document.querySelectorAll('.js-close-process-change').forEach(button => {
+    button.addEventListener('click', () => {
+        const modalEl = document.getElementById('hrProcessChangeModal');
+        if (!modalEl) return;
+
+        if (window.bootstrap && window.bootstrap.Modal) {
+            window.bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+        } else {
+            modalEl.classList.remove('show');
+            modalEl.style.display = 'none';
+            modalEl.setAttribute('aria-hidden', 'true');
+            document.body.classList.remove('modal-open');
+            document.querySelectorAll('.modal-backdrop').forEach(backdrop => backdrop.remove());
+        }
+    });
+});
 
 // Check for final approvals while HR keeps this page open.
 // Only the notification modal is refreshed; the rest of the page and unsaved form data stay intact.

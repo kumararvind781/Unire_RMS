@@ -175,11 +175,18 @@ $sidebarMaxItemByRole = [
 
 $sidebarMaxItem = $sidebarMaxItemByRole[$sidebarRole] ?? 0;
 
-// Final Approver should not see New Team Member Request, Add New Resource,
-// Bulk Upload, or Exit & Leave Management. Keep All Requests and Final Approval.
-$sidebarAllowedItems = ($sidebarRole === 'approver')
-    ? [1, 2, 4, 9, 10]
-    : range(1, $sidebarMaxItem);
+// Use explicit menu permissions for HR. HR needs All Requests and Process
+// Management, but must not see Employee Movement or New Team Member Request.
+// Explicit indexes also prevent HR from inheriting the Admin-only Master menu.
+if ($sidebarRole === 'hr') {
+    $sidebarAllowedItems = [1, 2, 4, 6, 7, 8, 9, 10, 11, 12];
+} elseif ($sidebarRole === 'approver') {
+    // Final Approver should not see New Team Member Request, Add New Resource,
+    // Bulk Upload, or Exit & Leave Management. Keep All Requests and Final Approval.
+    $sidebarAllowedItems = [1, 2, 4, 9, 10];
+} else {
+    $sidebarAllowedItems = range(1, $sidebarMaxItem);
+}
 
 // A Manager with Final Approval permission keeps Manager tabs and additionally
 // receives company-wide All Requests and Final Approval tabs.

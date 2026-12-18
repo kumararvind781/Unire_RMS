@@ -44,12 +44,12 @@ $currentRole = (string)(current_user()['role'] ?? '');
 // Managers can only nominate a resignation. HR handles all leave/exit classifications.
 if ($currentRole === 'manager') {
     // Managers can move legacy Bench employees to Working or nominate Resigned.
-    $statuses = ['Working', 'Resigned'];
+    $statuses = ['Working', 'Resigned', 'Notice Period'];
 } elseif ($currentRole === 'training_manager') {
     // Training Managers can manage Training team status as well as Working / Resigned.
-    $statuses = ['Working', 'Resigned', 'Training'];
+    $statuses = ['Working', 'Resigned', 'Training', 'Notice Period'];
 } else {
-    $statuses = ['Working', 'Bench', 'Training', 'Resigned'];
+    $statuses = ['Working', 'Bench', 'Training', 'Resigned', 'Notice Period'];
 }
 $days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
@@ -303,11 +303,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             exit('Managers cannot create new employees.');
         }
         foreach ([
-            // Managers cannot alter employee identity, joining details, designation,
-            // ownership, or process/flow allocation. HR/Admin retain full control.
-            'emp_code', 'name', 'doj', 'manager_id', 'designation', 'department', 'employee_role',
-            'process_name', 'process_code', 'seat_number',
-            'shift_time', 'working_days', 'week_offs', 'floor_id', 'block_id'
+            // Managers can edit operational profile fields for their own team, including
+            // role, status, billing, department/designation, expertise, destinations,
+            // and seat/shift details. Identity, ownership and process allocation stay locked.
+            'emp_code', 'name', 'doj', 'manager_id',
+            'process_name', 'process_code'
         ] as $locked) {
             $data[$locked] = $row[$locked] ?? null;
         }
@@ -316,14 +316,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $actorRole = (string)(current_user()['role'] ?? '');
     if ($actorRole === 'manager') {
         // Bench is not a selectable status. Existing Bench records can be changed to Working or Resigned.
-        if (!in_array((string)($data['status'] ?? ''), ['Working', 'Resigned'], true)) {
-            throw new RuntimeException('Managers can select only Working or Resigned. HR manages leave and final exit statuses.');
+        if (!in_array((string)($data['status'] ?? ''), ['Working', 'Resigned', 'Notice Period'], true)) {
+            throw new RuntimeException('Managers can select only Working, Resigned or Notice Period. HR manages leave and final exit statuses.');
         }
     } elseif ($actorRole === 'training_manager') {
-        if (!in_array((string)($data['status'] ?? ''), ['Working', 'Resigned', 'Training'], true)) {
-            throw new RuntimeException('Training Managers can select Working, Resigned or Training.');
+        if (!in_array((string)($data['status'] ?? ''), ['Working', 'Resigned', 'Training', 'Notice Period'], true)) {
+            throw new RuntimeException('Training Managers can select Working, Resigned, Training or Notice Period.');
         }
-    } elseif (!in_array((string)($data['status'] ?? ''), ['Working', 'Bench', 'Training', 'Resigned'], true)) {
+    } elseif (!in_array((string)($data['status'] ?? ''), ['Working', 'Bench', 'Training', 'Resigned', 'Notice Period'], true)) {
         throw new RuntimeException('Please use HR Exit & Leave Management to update Long Leave, Absconding or final exit statuses.');
     }
 
@@ -418,8 +418,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 
     if ($selectedManagerRole === 'training_manager') {
-        if (!in_array((string)($data['status'] ?? ''), ['Working', 'Resigned', 'Training'], true)) {
-            throw new RuntimeException('Employees assigned to a Training Manager must be Working, Resigned or Training.');
+        if (!in_array((string)($data['status'] ?? ''), ['Working', 'Resigned', 'Training', 'Notice Period'], true)) {
+            throw new RuntimeException('Employees assigned to a Training Manager must be Working, Resigned, Training or Notice Period.');
         }
         $data['billing_type'] = 'Non-Billable';
     } elseif (($data['status'] ?? '') === 'Training') {
@@ -701,7 +701,7 @@ layout_header($layoutTitle);
         <div class="col-md-4">
             <label class="form-label required">Designation</label>
             <div class="multi-master">
-                <button type="button" class="form-control multi-master-toggle" id="designationToggle" <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'disabled' : '' ?>>Select Designation</button>
+                <button type="button" class="form-control multi-master-toggle" id="designationToggle">Select Designation</button>
                 <div class="multi-master-panel" id="designationPanel" hidden>
                     <input type="search" class="form-control form-control-sm mb-2" id="designationSearch" placeholder="Search designation...">
                     <div id="designationOptions"></div>
@@ -734,13 +734,13 @@ layout_header($layoutTitle);
 
         <div class="col-md-6">
             <label class="form-label required">Process Name</label>
-            <select class="form-select" name="process_name" id="processSelect" required>
+            <select class="form-select" name="process_name" id="processSelect" required <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'disabled' : '' ?>>
                 <option value="">Select Process</option>
             </select>
         </div>
         <div class="col-md-6">
             <label class="form-label required">Process Code</label>
-            <input class="form-control" name="process_code" id="processCode"
+            <input class="form-control" name="process_code" id="processCode" <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'disabled' : '' ?>
                    value="<?= e($row['process_code'] ?? '') ?>" readonly required>
         </div>
         <div class="col-md-6">
@@ -870,7 +870,7 @@ layout_header($layoutTitle);
         </div>
         <div class="col-md-4" id="billingTypeWrap">
             <label class="form-label">Billing Type</label>
-            <select class="form-select" name="billing_type" id="billingType">
+            <select class="form-select" name="billing_type" id="billingType" <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'disabled' : '' ?>>
                 <option value="Billable" <?= $displayBillingType === 'Billable' ? 'selected' : '' ?>>Billable</option>
                 <option value="Non-Billable" <?= $displayBillingType === 'Non-Billable' ? 'selected' : '' ?>>Non-Billable</option>
                 <option value="Management Resource" <?= $displayBillingType === 'Management Resource' ? 'selected' : '' ?>>Management Resource</option>
@@ -879,7 +879,7 @@ layout_header($layoutTitle);
         </div>
         <div class="col-md-4" id="leftDateWrap" style="<?= ($row['status'] ?? '') === 'Left' ? '' : 'display:none;' ?>">
             <label class="form-label required">Left Date</label>
-            <input class="form-control" type="date" name="left_date" id="leftDate" value="<?= e($row['left_date'] ?? '') ?>">
+            <input class="form-control" type="date" name="left_date" id="leftDate" <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'disabled' : '' ?> value="<?= e($row['left_date'] ?? '') ?>">
         </div>
         <div class="col-md-4">
             <label class="form-label">Account Status (Automatic)</label>
@@ -1363,7 +1363,7 @@ layout_header($layoutTitle);
         exitCase.value = value;
         exitCasePreview.value = value;
 
-        if (status === 'Bench' || status === 'Training') {
+        if (status === 'Bench' || status === 'Training' || status === 'Notice Period') {
             billingType.value = 'Non-Billable';
             billingType.disabled = true;
         } else {
@@ -1376,10 +1376,11 @@ layout_header($layoutTitle);
     function enforceTrainingManagerStatus() {
         const selectedOption = managerSelect ? managerSelect.options[managerSelect.selectedIndex] : null;
         const isTrainingManager = !!(selectedOption && selectedOption.dataset.role === 'training_manager');
-        statusSelect.disabled = false;
+        // Employee Status is editable by Managers / Training Managers.
+        // Server-side validation still limits each role to its permitted statuses.
 
         // Do not force the status to Training: Training Managers may choose
-        // Working, Resigned or Training. Their resources remain Non-Billable.
+        // Working, Resigned, Training or Notice Period. Their resources remain Non-Billable.
         if (isTrainingManager) {
             billingType.value = 'Non-Billable';
             billingType.disabled = true;
