@@ -91,7 +91,7 @@ $managerSql = "
     ORDER BY CASE WHEN u.role='manager' THEN 0 ELSE 1 END,u.name
 ";
 $managerParams = [];
-if (in_array(($user['role'] ?? ''), ['manager','training_manager'], true)) {
+if (user_is_manager_scoped()) {
     $managerSql = str_replace(
         "WHERE u.role IN ('manager','training_manager') AND u.is_active=1",
         "WHERE u.role IN ('manager','training_manager') AND u.is_active=1 AND u.id=?",
@@ -125,10 +125,10 @@ $trainingSql = "
            OR u.role='training_manager'
       )";
 $trainingParams = [];
-if (($user['role'] ?? '') === 'training_manager') {
+if (user_is_training_manager_only()) {
     $trainingSql .= " AND e.manager_id=?";
     $trainingParams[] = (int)$user['id'];
-} elseif (!in_array(($user['role'] ?? ''), ['hr','admin','super_admin'], true)) {
+} elseif (!user_has_any_role(['hr','admin','super_admin','approver'])) {
     $trainingSql .= " AND 1=0";
 }
 $trainingSql .= " ORDER BY manager_name,e.tl_name,e.name";
@@ -188,7 +188,7 @@ $processSql = "
     WHERE u.role IN ('manager','training_manager') AND u.is_active=1
 ";
 $processParams = [];
-if (in_array(($user['role'] ?? ''), ['manager','training_manager'], true)) {
+if (user_is_manager_scoped()) {
     $processSql .= " AND u.id=?";
     $processParams[] = (int)$user['id'];
 }
@@ -242,7 +242,7 @@ $mpSql = "
     WHERE u.role='manager' AND u.is_active=1
 ";
 $mpParams=[];
-if (($user['role'] ?? '') === 'manager') {
+if (user_is_manager_only()) {
     $mpSql .= " AND u.id=?";
     $mpParams[]=(int)$user['id'];
 }
@@ -283,7 +283,7 @@ foreach ($managerProcessRows as $p) {
 $managerMismatches=[];
 foreach ($managers as $m) {
     if ($m['role']==='manager' &&
-        (($user['role'] ?? '')!=='manager' || (int)$m['id']===(int)$user['id']) &&
+        (!user_is_manager_only() || (int)$m['id']===(int)$user['id']) &&
         (int)$m['actual_bench'] !== (int)$m['bench_target']) {
         $managerMismatches[]=[
             'label'=>$m['name'],
@@ -313,7 +313,7 @@ require __DIR__ . '/includes/hr_process_change_notification.php';
         'Management Resource'=>$managementResource,
         'Resource Mismatches'=>count($allMismatches)
     ];
-    if (in_array(($user['role'] ?? ''), ['hr','admin','super_admin','training_manager'], true)) {
+    if (user_has_any_role(['hr','admin','super_admin','training_manager'])) {
         $dashboardCards['Training'] = count($trainingMembers);
         $dashboardCards['Resigned'] = $resigned;
         $dashboardCards['Left'] = $left;
@@ -504,7 +504,7 @@ require __DIR__ . '/includes/hr_process_change_notification.php';
     </details>
 </div>
 
-<?php if (in_array(($user['role'] ?? ''), ['hr','admin','super_admin','training_manager'], true)): ?>
+<?php if (user_has_any_role(['hr','admin','super_admin','training_manager'])): ?>
 <div class="content-card">
     <details>
         <summary class="d-flex justify-content-between align-items-center" style="cursor:pointer;list-style:none;">

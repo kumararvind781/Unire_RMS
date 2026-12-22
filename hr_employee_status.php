@@ -320,7 +320,7 @@ layout_header('Exit & Leave Management');
   <div class="modal-dialog modal-xl modal-dialog-scrollable"><div class="modal-content">
     <div class="modal-header">
       <h5 class="modal-title">Recently Approved Process Changes <span class="badge bg-info text-dark" id="hrProcessChangeCount"><?= count($processChangeRows) ?></span></h5>
-      <button type="button" class="btn-close js-close-process-change" aria-label="Close for now"></button>
+      <button type="button" class="btn-close js-close-process-change" data-bs-dismiss="modal" aria-label="Close for now"></button>
     </div>
     <div class="modal-body">
       <p class="small text-muted">These employees have been moved to a different process after Final Approval. Click Update after HR has updated the employee details in Keka. Each HR user acknowledges these items separately.</p>
@@ -344,7 +344,7 @@ layout_header('Exit & Leave Management');
         <?php endforeach; ?>
         </tbody></table></div>
     </div>
-    <div class="modal-footer"><small class="text-muted me-auto">The popup closes automatically when all listed employees are acknowledged.</small><button type="button" class="btn btn-outline-secondary js-close-process-change">Close for now</button></div>
+    <div class="modal-footer"><small class="text-muted me-auto">The popup closes automatically when all listed employees are acknowledged.</small><button type="button" class="btn btn-outline-secondary js-close-process-change" data-bs-dismiss="modal">Close for now</button></div>
   </div></div>
 </div>
 <?php endif; ?>
@@ -372,17 +372,27 @@ layout_header('Exit & Leave Management');
 <script>
 let processChangeModalEl = document.getElementById('hrProcessChangeModal');
 
+function cleanupProcessChangeModal() {
+    const modalEl = document.getElementById('hrProcessChangeModal');
+    if (!modalEl) return;
+    modalEl.classList.remove('show');
+    modalEl.style.display = 'none';
+    modalEl.setAttribute('aria-hidden', 'true');
+    modalEl.removeAttribute('aria-modal');
+    document.body.classList.remove('modal-open');
+    document.querySelectorAll('.modal-backdrop').forEach(backdrop => backdrop.remove());
+}
+
 function showProcessChangeModal() {
     processChangeModalEl = document.getElementById('hrProcessChangeModal');
     if (!processChangeModalEl) return;
-
     if (window.bootstrap && window.bootstrap.Modal) {
         window.bootstrap.Modal.getOrCreateInstance(processChangeModalEl).show();
     } else {
-        // Bootstrap JS may be loaded by layout_footer after this page script.
         processChangeModalEl.classList.add('show');
         processChangeModalEl.style.display = 'block';
         processChangeModalEl.removeAttribute('aria-hidden');
+        processChangeModalEl.setAttribute('aria-modal', 'true');
         document.body.classList.add('modal-open');
         if (!document.getElementById('hrProcessChangeFallbackBackdrop')) {
             const backdrop = document.createElement('div');
@@ -393,27 +403,24 @@ function showProcessChangeModal() {
     }
 }
 
+// Open only once. The old DOMContentLoaded + window.load calls could reopen
+// the popup after a user had already closed it.
 document.addEventListener('DOMContentLoaded', showProcessChangeModal, { once: true });
-window.addEventListener('load', showProcessChangeModal, { once: true });
 
-// Close for now only hides the modal. It does NOT acknowledge the notification.
-// It will be shown again on this HR user's next login; each HR user acknowledges independently.
-document.querySelectorAll('.js-close-process-change').forEach(button => {
-    button.addEventListener('click', () => {
-        const modalEl = document.getElementById('hrProcessChangeModal');
-        if (!modalEl) return;
-
-        if (window.bootstrap && window.bootstrap.Modal) {
-            window.bootstrap.Modal.getOrCreateInstance(modalEl).hide();
-        } else {
-            modalEl.classList.remove('show');
-            modalEl.style.display = 'none';
-            modalEl.setAttribute('aria-hidden', 'true');
-            document.body.classList.remove('modal-open');
-            document.querySelectorAll('.modal-backdrop').forEach(backdrop => backdrop.remove());
-        }
-    });
+// Close for now hides the popup only; it does not acknowledge or delete anything.
+document.addEventListener('click', event => {
+    const button = event.target.closest('.js-close-process-change');
+    if (!button) return;
+    const modalEl = document.getElementById('hrProcessChangeModal');
+    if (!modalEl) return;
+    if (window.bootstrap && window.bootstrap.Modal) {
+        window.bootstrap.Modal.getOrCreateInstance(modalEl).hide();
+    } else {
+        cleanupProcessChangeModal();
+    }
 });
+
+document.getElementById('hrProcessChangeModal')?.addEventListener('hidden.bs.modal', cleanupProcessChangeModal);
 
 // Check for final approvals while HR keeps this page open.
 // Only the notification modal is refreshed; the rest of the page and unsaved form data stay intact.

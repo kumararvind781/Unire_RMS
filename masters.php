@@ -5,7 +5,7 @@ roles(['super_admin', 'admin', 'hr', 'approver']);
 $msg = '';
 $kind = '';
 $user = current_user();
-$canManageMasterStatus = in_array(($user['role'] ?? ''), ['admin', 'super_admin'], true);
+$canManageMasterStatus = user_has_any_role(['admin', 'super_admin']);
 $selectedManager = (int)($_POST['manager_id'] ?? 0);
 
 // Central dropdown masters used by the New Employee form.

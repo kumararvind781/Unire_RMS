@@ -1,6 +1,18 @@
 <?php
 require __DIR__ . '/includes/bootstrap.php';
-roles(['admin', 'super_admin', 'approver', 'hr']);
+$user = current_user();
+$userRole = (string)($user['role'] ?? '');
+$userId = (int)($user['id'] ?? 0);
+
+// A Manager/Training Manager who also has Approver access receives company-wide
+// visibility. Only users without the Approver role remain requester-scoped.
+roles(['manager', 'training_manager', 'admin', 'super_admin', 'approver', 'hr']);
+$isOwnRequestsOnly =
+    (user_has_role('manager') || user_has_role('training_manager'))
+    && !user_has_role('approver')
+    && !user_has_role('admin')
+    && !user_has_role('super_admin')
+    && !user_has_role('hr');
 
 /*
  * All Requests combines BOTH request sources:
@@ -39,9 +51,17 @@ $resourceSql = "
     LEFT JOIN users requester ON requester.id = r.requested_by
     LEFT JOIN users current_manager ON current_manager.id = r.current_manager_id
     LEFT JOIN users decision_user ON decision_user.id = r.decision_by
-    ORDER BY r.created_at DESC, r.id DESC
 ";
-$resourceRows = $pdo->query($resourceSql)->fetchAll(PDO::FETCH_ASSOC);
+$resourceParams = [];
+if ($isOwnRequestsOnly) {
+    // Managers and Training Managers see only resource requests they personally submitted.
+    $resourceSql .= " WHERE r.requested_by = ?";
+    $resourceParams = [$userId];
+}
+$resourceSql .= " ORDER BY r.created_at DESC, r.id DESC";
+$resourceStmt = $pdo->prepare($resourceSql);
+$resourceStmt->execute($resourceParams);
+$resourceRows = $resourceStmt->fetchAll(PDO::FETCH_ASSOC);
 
 /* Employee movement requests */
 $movementSql = "
@@ -55,7 +75,7 @@ $movementSql = "
         requester.role AS requested_by_role,
         current_manager.name AS current_manager_name,
         NULL AS decision_by_name,
-        NULL AS remarks,
+        mr.movement_remark AS remarks,
         mr.new_department AS department,
         mr.new_process_name AS process_name,
         mr.new_process_code AS process_code,
@@ -72,9 +92,18 @@ $movementSql = "
     LEFT JOIN users current_manager ON current_manager.id = mr.current_manager_id
     LEFT JOIN users target_manager ON target_manager.id = mr.target_manager_id
     LEFT JOIN employees emp ON emp.id = mr.employee_id
-    ORDER BY mr.movement_date DESC, mr.id DESC
 ";
-$movementRows = $pdo->query($movementSql)->fetchAll(PDO::FETCH_ASSOC);
+$movementParams = [];
+if ($isOwnRequestsOnly) {
+    // Managers and Training Managers see only movement requests they personally submitted,
+    // not requests submitted by another user for the same employee.
+    $movementSql .= " WHERE mr.requested_by = ?";
+    $movementParams = [$userId];
+}
+$movementSql .= " ORDER BY mr.movement_date DESC, mr.id DESC";
+$movementStmt = $pdo->prepare($movementSql);
+$movementStmt->execute($movementParams);
+$movementRows = $movementStmt->fetchAll(PDO::FETCH_ASSOC);
 
 /* Normalize both sources for one combined register. */
 $allRows = [];
@@ -101,9 +130,9 @@ layout_header('All Requests');
 <div class="content-card">
     <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
         <div>
-            <h5 class="mb-1">Company-wide All Requests</h5>
+            <h5 class="mb-1"><?= $isOwnRequestsOnly ? 'My Submitted Requests' : 'Company-wide All Requests' ?></h5>
             <small class="text-muted">
-                Includes resource requests and employee movement requests submitted across the company.
+                <?= $isOwnRequestsOnly ? 'Shows only resource and employee movement requests submitted by you.' : 'Includes resource requests and employee movement requests submitted across the company.' ?>
             </small>
         </div>
         <span class="badge bg-primary"><?= number_format(count($allRows)) ?> Requests</span>
@@ -201,7 +230,14 @@ layout_header('All Requests');
                             <?php
                             $remarks = $r['remarks'] ?? '';
                             if ($r['source_type'] === 'Employee Movement') {
-                                $remarks = $r['movement_reason'] ?? '';
+                                $reasonText = trim((string)($r['movement_reason'] ?? ''));
+                                $remarkText = trim((string)($r['remarks'] ?? ''));
+                                $remarks = $reasonText;
+                                if ($remarkText !== '') {
+                                    $remarks .= ($remarks !== '' ? ' — ' : '') . 'Remark: ' . $remarkText;
+                                }
+                            } else {
+                                $remarks = (string)($r['remarks'] ?? '');
                             }
                             ?>
                             <?= e((string)($remarks ?: '—')) ?>

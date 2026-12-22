@@ -44,7 +44,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             if ($stage === 'pending_training') {
                 // Operations -> Training: the selected Training Manager decides.
-                if ($role !== 'training_manager') {
+                if (!user_has_role('training_manager')) {
                     throw new RuntimeException('Only the assigned Training Manager can decide this request.');
                 }
 
@@ -62,16 +62,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         training_decision_by = ?,
                         training_reason = ?,
                         training_decision_at = NOW(),
-                        approval_stage = 'pending_final'
+                        approval_stage = ?
                     WHERE id = ? AND approval_stage = 'pending_training'
                 ");
-                $up->execute([$action, $userId, $reason, $id]);
+                $nextStage = 'pending_final';
+                $up->execute([$action, $userId, $reason, $nextStage, $id]);
                 $decisionRoleLabel = 'Training Manager';
             } else {
                 // pending_manager:
                 // Training -> Operations: destination Manager decides.
                 // Operations -> another Manager's team: source Manager decides.
-                if ($role !== 'manager') {
+                if (!user_has_role('manager')) {
                     throw new RuntimeException('Only the assigned Manager can decide this request.');
                 }
 
@@ -98,10 +99,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         manager_decision_by = ?,
                         manager_reason = ?,
                         manager_decision_at = NOW(),
-                        approval_stage = 'pending_final'
+                        approval_stage = ?
                     WHERE id = ? AND approval_stage = 'pending_manager'
                 ");
-                $up->execute([$action, $userId, $reason, $id]);
+                $nextStage = 'pending_final';
+                $up->execute([$action, $userId, $reason, $nextStage, $id]);
                 $decisionRoleLabel = 'Manager';
             }
 
@@ -126,9 +128,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $mailBody = app_movement_email_summary($mailMovement)
                 . "{$decisionRoleLabel} Decision: " . strtoupper($action) . "\n"
                 . "Decision By: {$user['name']}\nRemarks: {$reason}\n"
-                . "Status: Sent to Final Approver for final decision.\n";
-            // Both managers receive the first-stage decision; Final Approvers are copied.
+                . ($action === 'approve'
+                    ? "Status: Sent to Final Approver for final decision.\n"
+                    : "Status: Rejected at first-stage review.\n");
+
+            // Both managers are informed about the first-stage decision by email.
             $managerEmails = app_movement_manager_emails($pdo, $mailMovement);
+            // Both first-stage outcomes proceed to Final Approver.
             $finalApproverEmails = app_movement_final_approver_emails($pdo);
 
             app_mail(
@@ -140,6 +146,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $managerEmails,
                 $finalApproverEmails
             );
+
+            // Both first-stage Approve and Reject now go to Final Approval.
+            // Notify Final Approvers and the involved managers with the recorded first-stage decision.
+            try {
+                $bitrixSummary = $mailBody;
+                $notifyIds = array_values(array_unique(array_filter(array_merge(
+                    function_exists('app_final_approver_ids') ? app_final_approver_ids($pdo) : [],
+                    [
+                        (int)($mailMovement['current_manager_id'] ?? 0),
+                        (int)($mailMovement['target_manager_id'] ?? 0),
+                        (int)($mailMovement['target_training_manager_id'] ?? 0)
+                    ]
+                ))));
+                if ($notifyIds) {
+                    app_bitrix_notify(
+                        $pdo,
+                        'new_movement',
+                        "Movement awaiting Final Approval - " . ($mailMovement['request_code'] ?? ''),
+                        $bitrixSummary,
+                        $notifyIds
+                    );
+                }
+            } catch (Throwable $bitrixError) {
+                error_log('UNIRE RMS first-stage movement Bitrix24 notification failed: ' . $bitrixError->getMessage());
+            }
         } catch (Throwable $e) {
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
@@ -163,7 +194,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if (
         $r['request_type'] === 'new_hire' &&
-        in_array($role, ['hr', 'admin', 'super_admin'], true) &&
+        user_has_any_role(['hr', 'admin', 'super_admin']) &&
         $r['status'] === 'pending_hr'
     ) {
         // HR must allocate employees through hr_resource_allocation.php.
@@ -195,7 +226,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     } elseif (
         $r['status'] === 'pending_final' &&
-        (in_array($role, ['approver', 'admin', 'super_admin'], true) || $canFinalApprove)
+        (user_has_any_role(['approver', 'admin', 'super_admin']) || $canFinalApprove)
     ) {
         $st = $action === 'approve' ? 'approved' : 'rejected';
         $pdo->prepare("
@@ -300,7 +331,7 @@ $resourceSql = "
     LEFT JOIN users du ON du.id = r.decision_by
     WHERE 1 = 1
 ";
-if ($role === 'manager') {
+if (user_has_role('manager')) {
     $resourceSql .= " AND (r.requested_by = {$userId} OR r.current_manager_id = {$userId})";
 }
 $resourceSql .= " ORDER BY r.created_at DESC";
@@ -337,7 +368,7 @@ $movementSql = "
 ";
 $movementRows = $pdo->query($movementSql)->fetchAll(PDO::FETCH_ASSOC);
 
-if ($role === 'manager') {
+if (user_has_role('manager')) {
     $movementRows = array_values(array_filter(
         $movementRows,
         static function (array $movement) use ($userId): bool {
@@ -352,7 +383,7 @@ if ($role === 'manager') {
             return (int)($movement['manager_decision_by'] ?? 0) === $userId;
         }
     ));
-} elseif ($role === 'training_manager') {
+} elseif (user_has_role('training_manager')) {
     $movementRows = array_values(array_filter(
         $movementRows,
         static function (array $movement) use ($userId): bool {
@@ -424,10 +455,10 @@ layout_header('My / Incoming Requests');
                     if ($trainingApproverId < 1) {
                         $trainingApproverId = (int)($m['target_manager_id'] ?? 0);
                     }
-                    $canDecideManager = $role === 'manager'
+                    $canDecideManager = user_has_role('manager')
                         && $managerApproverId === $userId
                         && ($m['approval_stage'] ?? '') === 'pending_manager';
-                    $canDecideTraining = $role === 'training_manager'
+                    $canDecideTraining = user_has_role('training_manager')
                         && $trainingApproverId === $userId
                         && ($m['approval_stage'] ?? '') === 'pending_training';
                     $canDecideMovement = $canDecideManager || $canDecideTraining;
@@ -491,7 +522,7 @@ layout_header('My / Incoming Requests');
         <div>
             <h5 class="mb-1">Resource Requests</h5>
             <small class="text-muted">
-                <?= in_array($role, ['admin', 'super_admin', 'approver', 'hr'], true)
+                <?= user_has_any_role(['admin', 'super_admin', 'approver', 'hr'])
                     ? 'Showing company-wide resource requests.'
                     : 'Showing requests submitted by you or awaiting your decision.' ?>
             </small>
@@ -529,13 +560,13 @@ layout_header('My / Incoming Requests');
                     }
                     $can = (
                         $r['status'] === 'pending_hr' &&
-                        in_array($role, ['hr', 'admin', 'super_admin'], true)
+                        user_has_any_role(['hr', 'admin', 'super_admin'])
                     ) || (
                         $r['status'] === 'pending_current_manager' &&
                         (int)$r['current_manager_id'] === $userId
                     ) || (
                         $r['status'] === 'pending_final' &&
-                        in_array($role, ['approver', 'admin', 'super_admin'], true)
+                        user_has_any_role(['approver', 'admin', 'super_admin'])
                     );
                     ?>
                     <tr>
@@ -547,7 +578,7 @@ layout_header('My / Incoming Requests');
                         <td><?= e(ucwords(str_replace('_', ' ', $r['status']))) ?></td>
                         <td><?= e($r['created_at']) ?></td>
                         <td>
-                            <?php if ($r['request_type'] === 'new_hire' && $r['status'] === 'pending_hr' && in_array($role, ['hr', 'admin', 'super_admin'], true)): ?>
+                            <?php if ($r['request_type'] === 'new_hire' && $r['status'] === 'pending_hr' && user_has_any_role(['hr', 'admin', 'super_admin'])): ?>
                                 <div class="d-flex flex-column gap-1">
                                     <a class="btn btn-sm btn-primary" href="hr_resource_allocation.php?id=<?= (int)$r['id'] ?>">Allocate Resources</a>
                                     <form method="post" class="d-flex flex-column gap-1">

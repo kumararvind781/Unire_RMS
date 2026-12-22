@@ -11,7 +11,7 @@ $nonBillableWhere = app_non_billable_employee_sql('e', 'u');
 $managementResourceWhere = app_management_resource_sql('e', 'u');
 $effectiveBillingSql = app_effective_billing_type_sql('e', 'u');
 $effectiveBillingConflictSql = app_effective_billing_type_sql('e', 'manager');
-if ($role === 'manager') {
+if (user_is_manager_only()) {
     $where .= ' AND e.manager_id=?';
     $params[] = (int)$user['id'];
 }
@@ -92,7 +92,7 @@ $mappingSql = "
     WHERE tl.is_active=1 AND p.is_active=1
 ";
 $mappingParams = [];
-if ($role === 'manager') {
+if (user_is_manager_only()) {
     $mappingSql .= ' AND tl.manager_id=?';
     $mappingParams[] = (int)$user['id'];
 }

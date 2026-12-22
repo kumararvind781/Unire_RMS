@@ -4,150 +4,191 @@ roles(['super_admin', 'admin']);
 
 $msg = '';
 $error = '';
+$event = 'movement_management_process_change';
 
-$events = [
-    'new_hire_request' => 'New Team Member Request → HR',
-    'existing_resource_request' => 'Existing Resource Request',
-    'cross_manager_movement' => 'Movement Request Submitted → Assigned Reviewer',
-    'movement_manager_decision' => 'Manager / Training Manager Decision',
-    'movement_final_decision' => 'Final Approver Decision → Both Managers',
-    'movement_management_process_change' => 'Final Movement Completed → Managers + Management CC',
-    'resource_request_decision' => 'Resource Request Decision / Allocation',
-    'hr_process_change_final_approval' => 'HR Alert → Final Process Change Approval'
-];
+function rms_mail_setting_row(PDO $pdo): array
+{
+    $row = $pdo->query("SELECT * FROM rms_mail_settings WHERE id=1")->fetch(PDO::FETCH_ASSOC);
+    return $row ?: [];
+}
 
-$automaticRecipients = [
-    'new_hire_request' => 'Active HR users are added automatically to To. Add other recipients in To or CC if required.',
-    'cross_manager_movement' => 'The assigned first-stage Manager / Training Manager is added automatically to To. If no first-stage Manager is required, active Final Approvers are added automatically.',
-    'movement_manager_decision' => 'Both movement Managers are added automatically to To. Active Final Approvers are added automatically to CC.',
-    'movement_final_decision' => 'Both movement Managers are added automatically to To after approve or reject.',
-    'movement_management_process_change' => 'After final approval, both movement Managers are added automatically to To. Add any additional management members in CC.',
-    'resource_request_decision' => 'The requesting Manager is added automatically to To. Final Approvers are copied when the request moves to final review.',
-    'hr_process_change_final_approval' => 'Active HR users are added automatically to To. Add other recipients in To or CC if required.',
-    'existing_resource_request' => 'Additional recipients only; workflow participants are notified automatically where applicable.'
-];
+function rms_final_cc(PDO $pdo, string $event): array
+{
+    $stmt = $pdo->prepare("SELECT email FROM email_recipients WHERE event_key=? AND recipient_type='cc' ORDER BY id");
+    $stmt->execute([$event]);
+    return $stmt->fetchAll(PDO::FETCH_COLUMN);
+}
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf();
-    $event = (string)($_POST['event_key'] ?? '');
+    $action = (string)($_POST['action'] ?? 'save');
 
-    if (!array_key_exists($event, $events)) {
-        $error = 'Invalid email event selected.';
-    } else {
-        // Validate every entered address before deleting/replacing saved recipients.
-        $parsed = [];
+    if ($action === 'save') {
+        $enabled = isset($_POST['enabled']) ? 1 : 0;
+        $host = trim((string)($_POST['host'] ?? ''));
+        $port = (int)($_POST['port'] ?? 587);
+        $username = trim((string)($_POST['username'] ?? ''));
+        $password = (string)($_POST['password'] ?? '');
+        $encryption = strtolower(trim((string)($_POST['encryption'] ?? 'tls')));
+        $fromEmail = trim((string)($_POST['from_email'] ?? ''));
+        $fromName = trim((string)($_POST['from_name'] ?? 'Unire RMS'));
+        $rawCc = trim((string)($_POST['cc_emails'] ?? ''));
+
+        $emails = [];
         $invalid = [];
-        foreach (['to' => 'to_emails', 'cc' => 'cc_emails'] as $type => $field) {
-            $raw = trim((string)($_POST[$field] ?? ''));
-            $addresses = $raw === '' ? [] : (preg_split('/[,;\r\n]+/', $raw) ?: []);
-            $parsed[$type] = [];
-            foreach ($addresses as $address) {
-                $address = trim($address);
-                if ($address === '') continue;
-                if (!filter_var($address, FILTER_VALIDATE_EMAIL)) {
-                    $invalid[] = $address;
-                    continue;
-                }
-                $parsed[$type][] = strtolower($address);
-            }
-            $parsed[$type] = array_values(array_unique($parsed[$type]));
+        foreach (($rawCc === '' ? [] : (preg_split('/[,;\r\n]+/', $rawCc) ?: [])) as $address) {
+            $address = strtolower(trim($address));
+            if ($address === '') continue;
+            if (!filter_var($address, FILTER_VALIDATE_EMAIL)) $invalid[] = $address;
+            else $emails[] = $address;
         }
 
-        if ($invalid) {
-            $error = 'Please correct these invalid email address(es): ' . implode(', ', $invalid);
+        if ($enabled && ($host === '' || $port < 1 || $port > 65535 || $username === '' || !filter_var($fromEmail, FILTER_VALIDATE_EMAIL))) {
+            $error = 'Please enter valid SMTP host, port, username and From Email.';
+        } elseif (!in_array($encryption, ['tls', 'ssl', 'none'], true)) {
+            $error = 'Encryption must be TLS, SSL or None.';
+        } elseif ($invalid) {
+            $error = 'Invalid CC email address: ' . implode(', ', $invalid);
         } else {
             try {
+                $old = rms_mail_setting_row($pdo);
+                $finalPassword = $password !== '' ? $password : (string)($old['password'] ?? ($config['mail']['password'] ?? ''));
                 $pdo->beginTransaction();
-                $pdo->prepare("DELETE FROM email_recipients WHERE event_key = ?")->execute([$event]);
 
-                foreach ($parsed as $type => $emails) {
-                    foreach ($emails as $email) {
-                        $insert = $pdo->prepare("
-                            INSERT IGNORE INTO email_recipients (event_key, recipient_type, email)
-                            VALUES (?, ?, ?)
-                        ");
-                        $insert->execute([$event, $type, $email]);
-                    }
-                }
+                $save = $pdo->prepare("
+                    INSERT INTO rms_mail_settings
+                        (id,enabled,host,port,username,password,encryption,from_email,from_name)
+                    VALUES (1,?,?,?,?,?,?,?,?)
+                    ON DUPLICATE KEY UPDATE
+                        enabled=VALUES(enabled),host=VALUES(host),port=VALUES(port),
+                        username=VALUES(username),password=VALUES(password),
+                        encryption=VALUES(encryption),from_email=VALUES(from_email),
+                        from_name=VALUES(from_name)
+                ");
+                $save->execute([$enabled, $host, $port, $username, $finalPassword, $encryption, $fromEmail, $fromName]);
+
+                $pdo->prepare("DELETE FROM email_recipients WHERE event_key=?")->execute([$event]);
+                $insert = $pdo->prepare("INSERT IGNORE INTO email_recipients (event_key,recipient_type,email) VALUES (?,'cc',?)");
+                foreach (array_values(array_unique($emails)) as $address) $insert->execute([$event, $address]);
 
                 $pdo->commit();
-                $msg = 'Email recipients saved successfully. To and CC are both optional; automatic workflow recipients are added by RMS where applicable.';
+                $msg = 'SMTP settings and final approval CC recipients saved.';
             } catch (Throwable $e) {
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
-                }
-                $error = 'Could not save recipients. ' . $e->getMessage();
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                $error = 'Could not save settings: ' . $e->getMessage();
+            }
+        }
+    } elseif ($action === 'test') {
+        $testTo = trim((string)($_POST['test_email'] ?? ''));
+        if (!filter_var($testTo, FILTER_VALIDATE_EMAIL)) {
+            $error = 'Enter a valid test recipient email address.';
+        } else {
+            try {
+                $mail = $config['mail'] ?? [];
+                if (!(bool)($mail['enabled'] ?? false)) throw new RuntimeException('Email is disabled. Save and enable SMTP settings first.');
+                if (!class_exists(\PHPMailer\PHPMailer\PHPMailer::class)) throw new RuntimeException('PHPMailer is not installed. Run composer install.');
+                $m = new \PHPMailer\PHPMailer\PHPMailer(true);
+                $m->isSMTP();
+                $m->Host = (string)($mail['host'] ?? '');
+                $m->Port = (int)($mail['port'] ?? 587);
+                $m->SMTPAuth = true;
+                $m->Username = (string)($mail['username'] ?? '');
+                $m->Password = (string)($mail['password'] ?? '');
+                $enc = strtolower((string)($mail['encryption'] ?? 'tls'));
+                if ($enc === 'ssl') $m->SMTPSecure = \PHPMailer\PHPMailer\PHPMailer::ENCRYPTION_SMTPS;
+                elseif ($enc === 'tls') $m->SMTPSecure = \PHPMailer\PHPMailer\PHPMailer::ENCRYPTION_STARTTLS;
+                else $m->SMTPAutoTLS = false;
+                $m->Timeout = 20;
+                $m->CharSet = 'UTF-8';
+                $from = (string)($mail['from_email'] ?? '');
+                $name = (string)($mail['from_name'] ?? 'UNIRE RMS');
+                if (!filter_var($from, FILTER_VALIDATE_EMAIL)) throw new RuntimeException('Invalid From Email.');
+                $m->setFrom($from, $name);
+                $m->addAddress($testTo);
+                $m->Subject = 'UNIRE RMS - SMTP Test Email';
+                $m->Body = "This is a test email from UNIRE RMS.\n\nIf you received this message, SMTP configuration is working.";
+                $m->send();
+                $msg = 'Test email sent to ' . $testTo . '. Check inbox and spam folder.';
+            } catch (Throwable $e) {
+                $error = 'SMTP test failed: ' . $e->getMessage();
             }
         }
     }
 }
 
-layout_header('Email Notification Settings');
+$row = rms_mail_setting_row($pdo);
+$mail = array_merge($config['mail'] ?? [], $row);
+$ccEmails = rms_final_cc($pdo, $event);
+layout_header('Email Settings');
 ?>
-<style>
-.email-settings-intro{color:#64748b;margin-bottom:1.25rem}
-.email-event-card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:20px;margin-bottom:16px;box-shadow:0 2px 8px rgba(15,23,42,.035)}
-.email-event-title{font-size:15px;font-weight:700;color:#1e293b;margin:0 0 16px}
-.email-field-label{display:block;font-size:13px;font-weight:600;color:#334155;margin:12px 0 6px}
-.email-field-help{font-size:12px;color:#64748b;margin-top:5px}
-.email-recipient-input{min-height:66px;resize:vertical}
-.email-save-row{display:flex;justify-content:flex-end;margin-top:14px}
-@media(max-width:600px){.email-event-card{padding:14px}.email-save-row .btn{width:100%}}
-</style>
+<div class="content-card" style="max-width:820px">
+    <h5 class="mb-2">Email Settings</h5>
+    <p class="text-muted mb-3">Manage SMTP details and the CC list for the final movement approval email from one place.</p>
+    <?php if ($msg): ?><div class="alert alert-success"><?= e($msg) ?></div><?php endif; ?>
+    <?php if ($error): ?><div class="alert alert-danger"><?= e($error) ?></div><?php endif; ?>
 
-<div class="content-card">
-    <p class="email-settings-intro">
-        Configure additional recipients for each notification. Enter multiple email addresses separated by commas, semicolons or new lines.
-        To and CC are optional. Movement participant emails are added automatically from the relevant users.email records.
-        Leave CC empty if you do not need additional recipients; notifications will still be sent to their automatic To recipients.
-    </p>
-
-    <?php if ($msg): ?>
-        <div class="alert alert-success"><?= e($msg) ?></div>
-    <?php endif; ?>
-    <?php if ($error): ?>
-        <div class="alert alert-danger"><?= e($error) ?></div>
-    <?php endif; ?>
-
-    <?php foreach ($events as $key => $label): ?>
-        <?php
-        $stmt = $pdo->prepare("
-            SELECT recipient_type, email
-            FROM email_recipients
-            WHERE event_key = ?
-            ORDER BY id ASC
-        ");
-        $stmt->execute([$key]);
-        $to = $cc = [];
-        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $recipient) {
-            if ($recipient['recipient_type'] === 'to') {
-                $to[] = $recipient['email'];
-            } elseif ($recipient['recipient_type'] === 'cc') {
-                $cc[] = $recipient['email'];
-            }
-        }
-        ?>
-        <form method="post" class="email-event-card">
-            <?= csrf_field() ?>
-            <input type="hidden" name="event_key" value="<?= e($key) ?>">
-            <h6 class="email-event-title"><?= e($label) ?></h6>
-
-            <label class="email-field-label" for="to_<?= e($key) ?>">Additional To <span class="text-muted fw-normal">(Optional)</span></label>
-            <textarea id="to_<?= e($key) ?>" class="form-control email-recipient-input"
-                name="to_emails" rows="2"
-                placeholder="name@example.com, another@example.com"><?= e(implode("\n", $to)) ?></textarea>
-            <div class="email-field-help">These addresses are added to automatic workflow recipients when the event has them.</div>
-
-            <label class="email-field-label" for="cc_<?= e($key) ?>">CC <span class="text-muted fw-normal">(Optional)</span></label>
-            <textarea id="cc_<?= e($key) ?>" class="form-control email-recipient-input"
-                name="cc_emails" rows="2"
-                placeholder="Leave blank if not required"><?= e(implode("\n", $cc)) ?></textarea>
-            <div class="email-field-help"><?= e($automaticRecipients[$key] ?? 'Additional recipients only.') ?></div>
-
-            <div class="email-save-row">
-                <button type="submit" class="btn btn-primary btn-sm">Save recipients</button>
+    <form method="post">
+        <?= csrf_field() ?>
+        <input type="hidden" name="action" value="save">
+        <div class="form-check form-switch mb-3">
+            <input class="form-check-input" type="checkbox" id="enabled" name="enabled" value="1" <?= !empty($mail['enabled']) ? 'checked' : '' ?>>
+            <label class="form-check-label fw-semibold" for="enabled">Enable email notifications</label>
+        </div>
+        <div class="row g-3">
+            <div class="col-md-8">
+                <label class="form-label">SMTP Host</label>
+                <input class="form-control" name="host" value="<?= e((string)($mail['host'] ?? '')) ?>" placeholder="smtp.example.com">
             </div>
-        </form>
-    <?php endforeach; ?>
+            <div class="col-md-4">
+                <label class="form-label">SMTP Port</label>
+                <input class="form-control" type="number" name="port" min="1" max="65535" value="<?= e((string)($mail['port'] ?? 587)) ?>">
+            </div>
+            <div class="col-md-6">
+                <label class="form-label">SMTP Username / Email</label>
+                <input class="form-control" type="text" name="username" value="<?= e((string)($mail['username'] ?? '')) ?>">
+            </div>
+            <div class="col-md-6">
+                <label class="form-label">SMTP Password</label>
+                <input class="form-control" type="password" name="password" autocomplete="new-password" placeholder="Leave blank to keep saved password">
+                <small class="text-muted">Password is not displayed after saving.</small>
+            </div>
+            <div class="col-md-4">
+                <label class="form-label">Encryption</label>
+                <select class="form-select" name="encryption">
+                    <?php foreach (['tls'=>'TLS','ssl'=>'SSL','none'=>'None'] as $value=>$label): ?>
+                        <option value="<?= e($value) ?>" <?= strtolower((string)($mail['encryption'] ?? 'tls')) === $value ? 'selected' : '' ?>><?= e($label) ?></option>
+                    <?php endforeach; ?>
+                </select>
+            </div>
+            <div class="col-md-8">
+                <label class="form-label">From Email</label>
+                <input class="form-control" type="email" name="from_email" value="<?= e((string)($mail['from_email'] ?? '')) ?>">
+            </div>
+            <div class="col-12">
+                <label class="form-label">From Name</label>
+                <input class="form-control" name="from_name" value="<?= e((string)($mail['from_name'] ?? 'Unire RMS')) ?>">
+            </div>
+            <div class="col-12">
+                <label class="form-label">Final Approval Email — CC IDs</label>
+                <textarea class="form-control" name="cc_emails" rows="3" placeholder="name@example.com, another@example.com"><?= e(implode("\n", $ccEmails)) ?></textarea>
+                <small class="text-muted">Only these additional CC addresses are managed here. Existing final-approval To recipients are still resolved by the movement workflow.</small>
+            </div>
+        </div>
+        <button type="submit" class="btn btn-primary mt-3">Save Settings</button>
+    </form>
+
+    <hr class="my-4">
+    <h6>Send Test Email</h6>
+    <form method="post" class="row g-2 align-items-end">
+        <?= csrf_field() ?>
+        <input type="hidden" name="action" value="test">
+        <div class="col-md-8">
+            <label class="form-label" for="test_email">Test recipient</label>
+            <input class="form-control" type="email" id="test_email" name="test_email" required placeholder="your-email@example.com">
+        </div>
+        <div class="col-md-4">
+            <button type="submit" class="btn btn-outline-primary w-100">Send Test Email</button>
+        </div>
+    </form>
 </div>
 <?php layout_footer(); ?>

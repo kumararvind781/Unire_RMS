@@ -22,20 +22,6 @@ function require_login(): void
     }
 }
 
-function roles(array $allowed): void
-{
-    require_login();
-    if (!in_array(current_user()['role'], $allowed, true)) {
-        http_response_code(403);
-        exit('Access denied.');
-    }
-}
-
-function is_privileged(): bool
-{
-    return in_array(current_user()['role'] ?? '', ['super_admin', 'admin', 'hr', 'approver'], true);
-}
-
 function csrf_field(): string
 {
     if (empty($_SESSION['csrf'])) {
@@ -70,61 +56,29 @@ function audit(PDO $pdo, int $actor, string $action, ?int $employeeId = null, ?a
 
 function manager_scope_sql(): string
 {
-    return current_user()['role'] === 'manager'
+    // A manager who also has Approver access must not be restricted to their
+    // own team when viewing company-wide employee data.
+    return user_has_role('manager') && !user_has_role('approver')
         ? ' AND e.manager_id = ' . (int) current_user()['id']
         : '';
 }
-// Shared employee movement eligibility rules.
-// Maker employees: <12 months = Low, 12-18 months = Medium, >18 months = High.
-// Checker employees currently in Training are always High.
-function movement_eligibility(?string $doj, ?string $last, string $employeeRole = '', string $status = ''): string
+// Eligibility calculation rules
+function movement_eligibility(?string $doj, ?string $last): string
 {
-    if (strcasecmp(trim($employeeRole), 'Checker') === 0 && strcasecmp(trim($status), 'Training') === 0) {
-        return 'High';
-    }
-
-    try {
-        if (!$doj) {
-            return 'Low';
-        }
-
-        $today = new DateTimeImmutable('today');
-        $baseline = new DateTimeImmutable($doj);
-
-        if ($baseline > $today) {
-            return 'Low';
-        }
-
-        if ($last) {
-            try {
-                $movementDate = new DateTimeImmutable($last);
-                if ($movementDate > $baseline && $movementDate <= $today) {
-                    $baseline = $movementDate;
-                }
-            } catch (Throwable $ignored) {
-                // Invalid movement dates are ignored; DOJ remains the baseline.
-            }
-        }
-
-        $twelveMonths = $baseline->modify('+12 months');
-        $eighteenMonths = $baseline->modify('+18 months');
-
-        if ($today < $twelveMonths) {
-            return 'Low';
-        }
-        if ($today <= $eighteenMonths) {
-            return 'Medium';
-        }
-        return 'High';
-    } catch (Throwable $e) {
+    if ($last && strtotime($last) > strtotime('-6 months')) {
         return 'Low';
     }
+    if (!$doj) {
+        return 'Low';
+    }
+    $months = (int) ((time() - strtotime($doj)) / (86400 * 30.4375));
+    return $months > 12 ? 'High' : ($months >= 6 ? 'Medium' : 'Low');
 }
 
-/**
- * Shared employee classification rules used by Dashboard, Process Management
- * and Resource Data Audit. Keep aliases internal to application SQL.
- */
+
+
+/* Restored original RMS employee and notification helpers. */
+
 function app_active_employee_sql(string $employeeAlias = 'e'): string
 {
     return "{$employeeAlias}.status NOT IN ('Left','Resigned','Absconding','Long Leave','Asked to Leave','Terminated')
@@ -182,10 +136,6 @@ function app_effective_billing_type_sql(string $employeeAlias = 'e', string $use
     END)";
 }
 
-/**
- * Convert the existing plain-text notification body into a branded, responsive
- * HTML email while retaining a readable plain-text alternative.
- */
 function app_mail_render_html(string $subject, string $body, string $logoCid, string $appUrl = ''): string
 {
     $esc = static fn(string $value): string => htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
@@ -281,137 +231,6 @@ function app_mail_render_html(string $subject, string $body, string $logoCid, st
     return $html;
 }
 
-function app_mail(PDO $pdo, array $config, string $event, string $subject, string $body,
-    array $extraTo = [], array $extraCc = [], array $extraBcc = []): void
-{
-    try {
-        // Recipients (including optional BCC) are maintained only on Email Notification Settings.
-        $q = $pdo->prepare("
-            SELECT recipient_type, email
-            FROM email_recipients
-            WHERE event_key = ? AND is_active = 1
-        ");
-        $q->execute([$event]);
-        $rows = $q->fetchAll(PDO::FETCH_ASSOC);
-
-        $to = $cc = $bcc = [];
-        foreach ($rows as $r) {
-            $email = trim((string)($r['email'] ?? ''));
-            if (!filter_var($email, FILTER_VALIDATE_EMAIL)) continue;
-            if (($r['recipient_type'] ?? '') === 'to') $to[] = $email;
-            elseif (($r['recipient_type'] ?? '') === 'cc') $cc[] = $email;
-            elseif (($r['recipient_type'] ?? '') === 'bcc') $bcc[] = $email;
-        }
-
-        $valid = static fn($v) => is_string($v) && filter_var(trim($v), FILTER_VALIDATE_EMAIL);
-        $to = array_values(array_unique(array_filter(array_merge($to, $extraTo), $valid)));
-        $cc = array_values(array_unique(array_filter(array_merge($cc, $extraCc), $valid)));
-        $bcc = array_values(array_unique(array_filter(array_merge($bcc, $extraBcc), $valid)));
-        $cc = array_values(array_diff($cc, $to));
-        $bcc = array_values(array_diff($bcc, $to, $cc));
-
-        $status = 'disabled';
-        $err = null;
-        $footer = "\n\n----------------------------------------\n"
-            . "This is an automated notification from UNIRE RMS. Please do not reply to this email. "
-            . "This mailbox is not monitored.\n";
-        $loggedBody = $body . $footer;
-
-        if (!$to) {
-            $status = 'failed';
-            $err = 'No valid To recipients resolved for this event.';
-        } elseif (!(bool)($config['mail']['enabled'] ?? false)) {
-            $status = 'disabled';
-            $err = 'Mail transport is disabled in config/config.php (mail.enabled=false).';
-        } else {
-            $mailConfig = $config['mail'] ?? [];
-            $fromEmail = trim((string)($mailConfig['from_email'] ?? $mailConfig['username'] ?? ''));
-            $fromName = (string)($mailConfig['from_name'] ?? 'Unire RMS');
-
-            try {
-                if (!class_exists(\PHPMailer\PHPMailer\PHPMailer::class)) {
-                    throw new RuntimeException('PHPMailer is not loaded. Run composer install in the RMS project directory.');
-                }
-
-                $mailer = new \PHPMailer\PHPMailer\PHPMailer(true);
-                $mailer->isSMTP();
-                $mailer->Host = trim((string)($mailConfig['host'] ?? ''));
-                $mailer->Port = (int)($mailConfig['port'] ?? 587);
-                $mailer->SMTPAuth = true;
-                $mailer->Username = trim((string)($mailConfig['username'] ?? ''));
-                $mailer->Password = (string)($mailConfig['password'] ?? '');
-                $encryption = strtolower(trim((string)($mailConfig['encryption'] ?? 'tls')));
-                $mailer->SMTPSecure = ($encryption === 'ssl' || $encryption === 'smtps')
-                    ? \PHPMailer\PHPMailer\PHPMailer::ENCRYPTION_SMTPS
-                    : \PHPMailer\PHPMailer\PHPMailer::ENCRYPTION_STARTTLS;
-                $mailer->CharSet = 'UTF-8';
-                $mailer->SMTPDebug = 0;
-                $mailer->Timeout = 20;
-
-                if (!filter_var($fromEmail, FILTER_VALIDATE_EMAIL)) {
-                    throw new RuntimeException('Invalid mail.from_email in config/config.php.');
-                }
-                $mailer->setFrom($fromEmail, $fromName);
-                $mailer->addReplyTo($fromEmail, $fromName);
-                foreach ($to as $email) $mailer->addAddress($email);
-                foreach ($cc as $email) $mailer->addCC($email);
-                foreach ($bcc as $email) $mailer->addBCC($email);
-
-                // Preserve the notification subject in the outgoing email.
-                $mailer->Subject = $subject;
-
-                $appUrl = trim((string)($config['app']['url'] ?? ''));
-                $logoPath = __DIR__ . '/../assets/images/unire-logo.png';
-                $logoEmbedded = is_file($logoPath);
-                $html = app_mail_render_html($subject, $body, 'unire_logo', $appUrl);
-                $mailer->isHTML(true);
-                $mailer->Body = $html;
-                $mailer->AltBody = $loggedBody;
-                if ($logoEmbedded) {
-                    $mailer->addEmbeddedImage($logoPath, 'unire_logo', 'unire-logo.png', 'base64', 'image/png');
-                }
-
-                $mailer->send();
-                $status = 'sent';
-            } catch (Throwable $mailError) {
-                $status = 'failed';
-                $err = $mailError->getMessage();
-            }
-        }
-
-        // Support both database versions: older log tables may not have recipient_bcc.
-        $logColumns = $pdo->query("SHOW COLUMNS FROM email_notification_logs")->fetchAll(PDO::FETCH_COLUMN);
-        $hasBccLog = in_array('recipient_bcc', $logColumns, true);
-
-        if ($hasBccLog) {
-            $log = $pdo->prepare("
-                INSERT INTO email_notification_logs
-                    (event_key, recipient_to, recipient_cc, recipient_bcc, subject, body, status, error_message)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ");
-            $log->execute([$event, implode(',', $to), implode(',', $cc), implode(',', $bcc), $subject, $loggedBody, $status, $err]);
-        } else {
-            $log = $pdo->prepare("
-                INSERT INTO email_notification_logs
-                    (event_key, recipient_to, recipient_cc, subject, body, status, error_message)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            ");
-            $log->execute([$event, implode(',', $to), implode(',', $cc), $subject, $loggedBody, $status, $err]);
-        }
-    } catch (Throwable $e) {
-        // Email delivery/logging must never roll back or interrupt a saved RMS action.
-        error_log('UNIRE RMS email notification error [' . $event . ']: ' . $e->getMessage());
-    }
-}
-
-function app_user_email(PDO $pdo, int $userId): ?string
-{
-    if ($userId <= 0) return null;
-    $stmt=$pdo->prepare("SELECT email FROM users WHERE id=? AND is_active=1 LIMIT 1");
-    $stmt->execute([$userId]); $email=trim((string)$stmt->fetchColumn());
-    return filter_var($email,FILTER_VALIDATE_EMAIL) ? $email : null;
-}
-
 function app_user_emails(PDO $pdo, array $userIds): array
 {
     $ids = array_values(array_unique(array_filter(array_map('intval', $userIds), static fn(int $id): bool => $id > 0)));
@@ -460,7 +279,6 @@ function app_role_emails(PDO $pdo, array $roles): array
     return array_values(array_unique($emails));
 }
 
-/** Email addresses for both sides of an employee movement. */
 function app_movement_manager_emails(PDO $pdo, array $movement): array
 {
     return app_user_emails($pdo, [
@@ -470,7 +288,6 @@ function app_movement_manager_emails(PDO $pdo, array $movement): array
     ]);
 }
 
-/** Active users who can act as Final Approver in the RMS approval workflow. */
 function app_movement_final_approver_emails(PDO $pdo, int $unusedTargetManagerId = 0): array
 {
     try {
@@ -504,7 +321,6 @@ function app_movement_final_approver_emails(PDO $pdo, int $unusedTargetManagerId
     return array_values(array_unique($emails));
 }
 
-/** Reports To user first; fallback role order is Admin, HR, Super Admin. */
 function app_reporting_manager_or_fallback_emails(PDO $pdo, int $userId): array
 {
     if ($userId > 0) {
@@ -520,9 +336,372 @@ function app_reporting_manager_or_fallback_emails(PDO $pdo, int $userId): array
     }
     return [];
 }
+
+function app_mail(
+    PDO $pdo,
+    array $config,
+    string $event,
+    string $subject,
+    string $body,
+    array $extraTo = [],
+    array $extraCc = []
+): void
+{
+    $q = $pdo->prepare("SELECT recipient_type,email FROM email_recipients WHERE event_key=? AND is_active=1");
+    $q->execute([$event]);
+    $rows = $q->fetchAll();
+
+    $to = [];
+    $cc = [];
+    foreach ($rows as $r) {
+        if ($r['recipient_type'] === 'to') {
+            $to[] = $r['email'];
+        } else {
+            $cc[] = $r['email'];
+        }
+    }
+
+    // Merge automatic user recipients with the event's configured To/CC list.
+    $to = array_values(array_unique(array_filter(array_merge($to, $extraTo), static fn($v) => filter_var($v, FILTER_VALIDATE_EMAIL))));
+    $cc = array_values(array_unique(array_filter(array_merge($cc, $extraCc), static fn($v) => filter_var($v, FILTER_VALIDATE_EMAIL))));
+    $cc = array_values(array_diff($cc, $to));
+
+    $status = 'disabled';
+    $err = null;
+
+    if (($config['mail']['enabled'] ?? false) && $to) {
+        $fromEmail = (string)($config['mail']['from_email'] ?? 'noreply@example.com');
+        $fromName = (string)($config['mail']['from_name'] ?? 'Unire RMS');
+        $headers = "From: " . $fromName . " <" . $fromEmail . ">\r\n";
+        $headers .= "Reply-To: " . $fromEmail . "\r\n";
+        if ($cc) {
+            $headers .= "Cc: " . implode(',', $cc) . "\r\n";
+        }
+        $body .= "\n\n----------------------------------------\n";
+        $body .= "This is an automated notification from UNIRE RMS. Please do not reply to this email. This mailbox is not monitored.\n";
+        $headers .= "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n";
+        $status = @mail(implode(',', $to), $subject, $body, $headers) ? 'sent' : 'failed';
+        if ($status === 'failed') {
+            $err = 'PHP mail() returned false. Configure server SMTP/relay.';
+        }
+    } elseif (!$to) {
+        $status = 'failed';
+        $err = 'No active To recipients configured.';
+    }
+
+    $s = $pdo->prepare("INSERT INTO email_notification_logs(event_key,recipient_to,recipient_cc,subject,body,status,error_message) VALUES(?,?,?,?,?,?,?)");
+    $s->execute([$event, implode(',', $to), implode(',', $cc), $subject, $body, $status, $err]);
+}
+
+/**
+ * Return an active user's email address. User emails are used automatically
+ * for movement workflow notifications; event To/CC remains configurable.
+ */
+function app_user_email(PDO $pdo, int $userId): ?string
+{
+    if ($userId <= 0) return null;
+    $stmt = $pdo->prepare("SELECT email FROM users WHERE id = ? AND is_active = 1 LIMIT 1");
+    $stmt->execute([$userId]);
+    $email = trim((string)$stmt->fetchColumn());
+    return filter_var($email, FILTER_VALIDATE_EMAIL) ? $email : null;
+}
+
+/** Return active final approver RMS user IDs. */
+function app_final_approver_ids(PDO $pdo): array
+{
+    $q = $pdo->query("SELECT id FROM users WHERE is_active=1 AND (role='approver' OR can_final_approve=1)");
+    return array_values(array_unique(array_map('intval', $q->fetchAll(PDO::FETCH_COLUMN))));
+}
+
+/** Return active final approver email addresses. */
+function app_final_approver_emails(PDO $pdo): array
+{
+    $stmt = $pdo->query("
+        SELECT DISTINCT email
+        FROM users
+        WHERE is_active = 1
+          AND email IS NOT NULL AND email <> ''
+          AND (role = 'approver' OR can_final_approve = 1)
+    ");
+    $emails = [];
+    foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $email) {
+        $email = trim((string)$email);
+        if (filter_var($email, FILTER_VALIDATE_EMAIL)) $emails[] = $email;
+    }
+    return array_values(array_unique($emails));
+}
+
+/** Build a readable movement summary for email bodies. */
 function app_movement_email_summary(array $m): string
 {
-    return "Request Code: ".($m['request_code']??'-')."\nEmployee: ".($m['employee_name']??'-')." (".($m['emp_code']??'-').")\nFrom Manager: ".($m['current_manager']??'-')."\nTo Manager: ".($m['target_manager']??'-')."\nPrevious Process: ".($m['old_process_name']??'-')."\nRequested Process: ".($m['new_process_name']??'-')."\nMovement Reason: ".($m['movement_reason']??'-')."\n";
+    return "Request Code: " . ($m['request_code'] ?? '-') . "\n"
+        . "Employee: " . ($m['employee_name'] ?? '-') . " (" . ($m['emp_code'] ?? '-') . ")\n"
+        . "From Manager: " . ($m['current_manager'] ?? '-') . "\n"
+        . "To Manager: " . ($m['target_manager'] ?? '-') . "\n"
+        . "Previous Process: " . ($m['old_process_name'] ?? '-') . "\n"
+        . "Requested Process: " . ($m['new_process_name'] ?? '-') . "\n"
+        . "Movement Reason: " . ($m['movement_reason'] ?? '-') . "\n";
+}
+
+
+/** Read a Bitrix24 setting stored in RMS database. */
+function app_bitrix_setting(PDO $pdo, string $key, string $default = ''): string
+{
+    try {
+        $q = $pdo->prepare('SELECT setting_value FROM bitrix24_settings WHERE setting_key=? LIMIT 1');
+        $q->execute([$key]);
+        $v = $q->fetchColumn();
+        return $v === false ? $default : (string)$v;
+    } catch (Throwable $e) {
+        return $default;
+    }
+}
+
+/**
+ * Format RMS events for Bitrix24 Messenger and personal notifications.
+ * Uses Bitrix IM BBCode rather than HTML, which is not rendered as an email template.
+ */
+function app_bitrix_format_message(string $subject, string $body, string $rmsUrl = 'https://rms.unire.co.in'): string
+{
+    $subject = trim($subject);
+    $body = trim(str_replace(["\r\n", "\r"], "\n", $body));
+    $lines = [];
+
+    foreach (explode("\n", $body) as $line) {
+        $line = trim($line);
+        if ($line === '') {
+            $lines[] = '';
+            continue;
+        }
+
+        // Make request fields easier to scan in Bitrix Messenger.
+        if (preg_match('/^([^:]{2,45}:)(\s*)(.*)$/u', $line, $m)) {
+            $lines[] = '[b]' . $m[1] . '[/b] ' . $m[3];
+        } else {
+            $lines[] = $line;
+        }
+    }
+
+    $upperSubject = strtoupper($subject);
+    $upperBody = strtoupper($body);
+    $status = '🔵 NEW REQUEST';
+
+    // A first-stage decision is not the final movement outcome.
+    $isAwaitingFinal = (
+        strpos($upperSubject, 'AWAITING FINAL APPROVAL') !== false
+        || strpos($upperSubject, 'PENDING FINAL') !== false
+    );
+
+    if ($isAwaitingFinal) {
+        if (
+            preg_match('/(?:MANAGER|TRAINING) DECISION:\s*REJECT\b/', $upperBody)
+            || preg_match('/\bDECISION:\s*REJECT\b/', $upperBody)
+        ) {
+            $status = '🟠 PENDING FINAL APPROVAL · FIRST-STAGE REJECTED';
+        } elseif (
+            preg_match('/(?:MANAGER|TRAINING) DECISION:\s*APPROVE\b/', $upperBody)
+            || preg_match('/\bDECISION:\s*APPROVE\b/', $upperBody)
+        ) {
+            $status = '🟠 PENDING FINAL APPROVAL · FIRST-STAGE APPROVED';
+        } else {
+            $status = '🟠 PENDING FINAL APPROVAL';
+        }
+    } elseif (preg_match('/\bMOVEMENT\s+REJECT\b/', $upperSubject)) {
+        $status = '🔴 REJECTED';
+    } elseif (preg_match('/\bMOVEMENT\s+APPROVE\b/', $upperSubject)) {
+        $status = '🟢 APPROVED';
+    } elseif (strpos($upperSubject, 'REJECT') !== false) {
+        $status = '🔴 REJECTED';
+    } elseif (strpos($upperSubject, 'APPROV') !== false && strpos($upperSubject, 'AWAITING') === false) {
+        $status = '🟢 APPROVED';
+    } elseif (strpos($upperSubject, 'TRAINING') !== false) {
+        $status = '🟠 TRAINING';
+    }
+
+    $parts = [
+        '[b]UNIRE RMS[/b]  |  [i]RESOURCE MANAGEMENT SYSTEM[/i]',
+        $status,
+        '',
+        '[b]' . $subject . '[/b]',
+        '',
+        implode("\n", $lines),
+        '',
+        '━━━━━━━━━━━━━━━━━━━━',
+        '[b]UNIRE Resource Management[/b]'
+    ];
+
+    $rmsUrl = trim($rmsUrl);
+    if (
+        $rmsUrl !== ''
+        && filter_var($rmsUrl, FILTER_VALIDATE_URL)
+        && in_array(strtolower((string)parse_url($rmsUrl, PHP_URL_SCHEME)), ['http', 'https'], true)
+    ) {
+        $parts[] = '[url=' . $rmsUrl . ']Open UNIRE RMS[/url]';
+    }
+
+    $parts[] = '[i]Automated notification from UNIRE RMS. Please do not reply.[/i]';
+    return implode("\n", $parts);
+}
+
+/**
+ * Send both a Bitrix24 Messenger message and a personal notification.
+ * All Bitrix failures are isolated: they are logged and never interrupt RMS workflows.
+ */
+function app_bitrix_notify(PDO $pdo, string $event, string $subject, string $body, array $userIds = []): void
+{
+    $status = 'disabled';
+    $error = null;
+    $recipients = [];
+    // Build a compact, branded Bitrix24 message (BBCode supported by Bitrix IM).
+    $message = app_bitrix_format_message($subject, $body, app_bitrix_setting($pdo, 'rms_url', 'https://rms.unire.co.in'));
+
+    try {
+        $pdo->exec("CREATE TABLE IF NOT EXISTS bitrix24_notification_logs (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            event_key VARCHAR(100) NOT NULL,
+            recipients TEXT NULL,
+            message TEXT NOT NULL,
+            status VARCHAR(30) NOT NULL,
+            error_message TEXT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+        if (app_bitrix_setting($pdo, 'enabled', '0') !== '1') {
+            $status = 'disabled';
+        } elseif (app_bitrix_setting($pdo, 'event_' . $event, '1') !== '1') {
+            $status = 'skipped';
+        } else {
+            $hook = rtrim(trim(app_bitrix_setting($pdo, 'webhook_url')), '/') . '/';
+            if (!preg_match('~^https://[^/]+/rest/\d+/[^/]+/$~i', $hook)) {
+                throw new RuntimeException('Bitrix24 webhook URL is missing or invalid.');
+            }
+
+            $map = $pdo->prepare(
+                'SELECT bitrix_user_id FROM bitrix24_user_map WHERE rms_user_id=? AND is_active=1 LIMIT 1'
+            );
+            foreach (array_unique(array_filter(array_map('intval', $userIds))) as $rmsUserId) {
+                $map->execute([$rmsUserId]);
+                $bitrixUserId = (int)$map->fetchColumn();
+                if ($bitrixUserId > 0) {
+                    $recipients[] = $bitrixUserId;
+                }
+            }
+
+            $extra = preg_split('/[\s,;]+/', app_bitrix_setting($pdo, 'extra_user_ids')) ?: [];
+            foreach ($extra as $id) {
+                if ((int)$id > 0) {
+                    $recipients[] = (int)$id;
+                }
+            }
+            $recipients = array_values(array_unique($recipients));
+            $chatId = (int)app_bitrix_setting($pdo, 'group_chat_id');
+
+            if (!$recipients && $chatId < 1) {
+                throw new RuntimeException('No mapped Bitrix24 users or group chat configured for this event.');
+            }
+
+            $failures = [];
+            $successes = [];
+
+            // Each recipient receives a Messenger chat message and a personal notification.
+            foreach ($recipients as $bitrixUserId) {
+                foreach ([
+                    'im.message.add' => ['DIALOG_ID' => (string)$bitrixUserId, 'MESSAGE' => $message],
+                    'im.notify' => ['USER_ID' => $bitrixUserId, 'MESSAGE' => $message],
+                ] as $method => $params) {
+                    $ch = curl_init($hook . $method . '.json');
+                    curl_setopt_array($ch, [
+                        CURLOPT_POST => true,
+                        CURLOPT_RETURNTRANSFER => true,
+                        CURLOPT_CONNECTTIMEOUT => 8,
+                        CURLOPT_TIMEOUT => 15,
+                        CURLOPT_SSL_VERIFYPEER => true,
+                        CURLOPT_SSL_VERIFYHOST => 2,
+                        CURLOPT_HTTPHEADER => ['Content-Type: application/x-www-form-urlencoded'],
+                        CURLOPT_POSTFIELDS => http_build_query($params, '', '&', PHP_QUERY_RFC3986),
+                    ]);
+
+                    $raw = curl_exec($ch);
+                    $curlError = curl_error($ch);
+                    $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                    curl_close($ch);
+
+                    $decoded = is_string($raw) ? json_decode($raw, true) : null;
+                    if ($curlError !== '') {
+                        $failures[] = $method . ' for user ' . $bitrixUserId . ': cURL ' . $curlError;
+                    } elseif ($httpCode < 200 || $httpCode >= 300) {
+                        $failures[] = $method . ' for user ' . $bitrixUserId . ': HTTP ' . $httpCode;
+                    } elseif (!is_array($decoded)) {
+                        $failures[] = $method . ' for user ' . $bitrixUserId . ': invalid JSON response';
+                    } elseif (!empty($decoded['error'])) {
+                        $failures[] = $method . ' for user ' . $bitrixUserId . ': '
+                            . (string)($decoded['error_description'] ?? $decoded['error']);
+                    } elseif (!array_key_exists('result', $decoded) || $decoded['result'] === null || $decoded['result'] === false) {
+                        $failures[] = $method . ' for user ' . $bitrixUserId . ': Bitrix24 did not confirm success';
+                    } else {
+                        $successes[] = $method . ' user ' . $bitrixUserId;
+                    }
+                }
+            }
+
+            // Group chat receives a Messenger message only (notifications are personal).
+            if ($chatId > 0) {
+                $method = 'im.message.add';
+                $params = ['DIALOG_ID' => 'chat' . $chatId, 'MESSAGE' => $message];
+                $ch = curl_init($hook . $method . '.json');
+                curl_setopt_array($ch, [
+                    CURLOPT_POST => true,
+                    CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_CONNECTTIMEOUT => 8,
+                    CURLOPT_TIMEOUT => 15,
+                    CURLOPT_SSL_VERIFYPEER => true,
+                    CURLOPT_SSL_VERIFYHOST => 2,
+                    CURLOPT_HTTPHEADER => ['Content-Type: application/x-www-form-urlencoded'],
+                    CURLOPT_POSTFIELDS => http_build_query($params, '', '&', PHP_QUERY_RFC3986),
+                ]);
+                $raw = curl_exec($ch);
+                $curlError = curl_error($ch);
+                $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                curl_close($ch);
+                $decoded = is_string($raw) ? json_decode($raw, true) : null;
+
+                if ($curlError !== '') {
+                    $failures[] = $method . ' group chat ' . $chatId . ': cURL ' . $curlError;
+                } elseif ($httpCode < 200 || $httpCode >= 300) {
+                    $failures[] = $method . ' group chat ' . $chatId . ': HTTP ' . $httpCode;
+                } elseif (!is_array($decoded)) {
+                    $failures[] = $method . ' group chat ' . $chatId . ': invalid JSON response';
+                } elseif (!empty($decoded['error'])) {
+                    $failures[] = $method . ' group chat ' . $chatId . ': '
+                        . (string)($decoded['error_description'] ?? $decoded['error']);
+                } elseif (!array_key_exists('result', $decoded) || $decoded['result'] === null || $decoded['result'] === false) {
+                    $failures[] = $method . ' group chat ' . $chatId . ': Bitrix24 did not confirm success';
+                } else {
+                    $successes[] = $method . ' group chat ' . $chatId;
+                }
+            }
+
+            if ($failures) {
+                throw new RuntimeException(implode(' | ', $failures));
+            }
+            $status = $successes ? 'sent' : 'failed';
+            if (!$successes) {
+                $error = 'Bitrix24 returned no confirmed delivery result.';
+            }
+        }
+    } catch (Throwable $e) {
+        $status = 'failed';
+        $error = $e->getMessage();
+        error_log('UNIRE RMS Bitrix24 notification failed: ' . $error);
+    }
+
+    try {
+        $pdo->prepare(
+            'INSERT INTO bitrix24_notification_logs(event_key,recipients,message,status,error_message) VALUES(?,?,?,?,?)'
+        )->execute([$event, implode(',', $recipients), $message, $status, $error]);
+    } catch (Throwable $ignored) {
+        error_log('UNIRE RMS Bitrix24 log failed: ' . $ignored->getMessage());
+    }
 }
 
 function layout_header(string $title): void
@@ -545,7 +724,7 @@ function layout_header(string $title): void
 
     if ($layoutUser) {
         echo '<span class="app-user-name">' . e($layoutUser['name'] ?? '') . '</span>';
-        echo '<span class="app-role-badge">' . e(str_replace('_', ' ', $layoutUser['role'] ?? '')) . '</span>';
+        echo '<span class="app-role-badge">' . e(user_has_role('manager') && user_has_role('approver') ? 'Manager + Approver' : ucwords(str_replace('_', ' ', $layoutUser['role'] ?? ''))) . '</span>';
         echo '<a class="app-logout" href="logout.php">Logout</a>';
     }
 
@@ -567,3 +746,6 @@ function layout_footer(): void
     echo '<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>';
     echo '</body></html>';
 }
+
+// Central role and access controller. All page-level role helpers live here.
+require_once __DIR__ . '/access_control.php';

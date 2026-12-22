@@ -3,11 +3,23 @@ declare(strict_types=1);
 require __DIR__ . '/includes/bootstrap.php';
 roles(['manager', 'training_manager', 'admin', 'super_admin', 'approver', 'hr']);
 
+// Store the mandatory explanation for the dedicated Other – Move to Training reason.
+$remarkColumnCheck = $pdo->prepare("
+    SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE()
+      AND TABLE_NAME = 'movement_requests'
+      AND COLUMN_NAME = 'movement_remark'
+");
+$remarkColumnCheck->execute();
+if (!(int) $remarkColumnCheck->fetchColumn()) {
+    $pdo->exec("ALTER TABLE movement_requests ADD COLUMN movement_remark TEXT NULL AFTER movement_reason");
+}
+
 $user = current_user();
 $uid = (int) $user['id'];
 $role = (string) $user['role'];
-$isManager = $role === 'manager';
-$isTrainingManager = $role === 'training_manager';
+$isManager = user_has_role('manager');
+$isTrainingManager = user_has_role('training_manager');
 
 $managers = $pdo->query("SELECT id,name FROM users WHERE role='manager' AND is_active=1 ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
 $trainingManagers = $pdo->query("SELECT id,name FROM users WHERE role='training_manager' AND is_active=1 ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
@@ -46,15 +58,15 @@ $historyArgs = $historyScopeArgs;
 if ($historySearch !== '') {
     $historyWhere .= " AND (
         e.name LIKE ? OR e.emp_code LIKE ? OR mr.request_code LIKE ?
-        OR mr.movement_reason LIKE ? OR mr.new_process_name LIKE ?
+        OR mr.movement_reason LIKE ? OR mr.movement_remark LIKE ? OR mr.new_process_name LIKE ?
         OR req.name LIKE ? OR src.name LIKE ? OR dst.name LIKE ?
     )";
     $term = '%' . $historySearch . '%';
-    array_push($historyArgs, $term, $term, $term, $term, $term, $term, $term, $term);
+    array_push($historyArgs, $term, $term, $term, $term, $term, $term, $term, $term, $term);
 }
 
 $historySql = "
-    SELECT mr.id, mr.request_code, mr.movement_date, mr.movement_reason,
+    SELECT mr.id, mr.request_code, mr.movement_date, mr.movement_reason, mr.movement_remark,
            mr.approval_stage, mr.new_process_name, mr.new_tl_name, mr.new_status,
            e.name AS employee_name, e.emp_code,
            req.name AS requested_by_name,
@@ -90,7 +102,7 @@ if (($_GET['export_history'] ?? '') === 'csv') {
     header('Cache-Control: no-store, no-cache, must-revalidate');
     echo "\xEF\xBB\xBF";
     $output = fopen('php://output', 'w');
-    fputcsv($output, ['Date', 'Employee', 'Employee Code', 'Request Code', 'Reason', 'From Manager', 'Requested By', 'To Manager', 'New Process', 'New TL', 'New Status', 'Approval Status']);
+    fputcsv($output, ['Date', 'Employee', 'Employee Code', 'Request Code', 'Reason', 'Remark', 'From Manager', 'Requested By', 'To Manager', 'New Process', 'New TL', 'New Status', 'Approval Status']);
     foreach ($movementHistory as $row) {
         fputcsv($output, array_map($safeCell, [
             $row['movement_date'] ?? '',
@@ -98,6 +110,7 @@ if (($_GET['export_history'] ?? '') === 'csv') {
             $row['emp_code'] ?? '',
             $row['request_code'] ?? '',
             $row['movement_reason'] ?? '',
+            $row['movement_remark'] ?? '',
             $row['source_manager_name'] ?? '',
             $row['requested_by_name'] ?? '',
             $row['target_manager_name'] ?? '',
@@ -133,8 +146,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf();
     try {
         $reason = trim((string) ($_POST['movement_reason'] ?? ''));
-        if (!in_array($reason, ['Replacement', 'Bench', 'Downsize', 'Suspension'], true))
+        if (!in_array($reason, ['Replacement', 'Bench', 'Downsize', 'Suspension', 'Other – Move to Training', 'Move to Training'], true))
             throw new RuntimeException('Select a valid movement reason.');
+        $movementRemark = trim((string) ($_POST['movement_remark'] ?? ''));
+        if (in_array($reason, ['Other – Move to Training', 'Move to Training'], true) && $movementRemark === '') {
+            throw new RuntimeException('Please enter a remark for ' . $reason . '.');
+        }
+        $movementRemark = in_array($reason, ['Other – Move to Training', 'Move to Training'], true) ? $movementRemark : null;
         $moveDate = trim((string) ($_POST['movement_date'] ?? ''));
         if (!$moveDate || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $moveDate))
             throw new RuntimeException('Select a valid movement date.');
@@ -144,7 +162,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         // request context when the legacy hidden request_manager_id is blank.
         $postedRequestManagerId = (int) ($_POST['request_manager_id'] ?? 0);
         if ($quickMode && !$postedRequestManagerId) {
-            $postedRequestManagerId = (int) ($_POST['target_manager_id'] ?? 0);
+            $postedRequestManagerId = $reason === 'Move to Training'
+                ? (int) ($_POST['source_manager_id'] ?? 0)
+                : (int) ($_POST['target_manager_id'] ?? 0);
         }
         $requestManagerId = ($isManager || $isTrainingManager) ? $uid : $postedRequestManagerId;
         $requestRole = ($isManager || $isTrainingManager) ? $role : 'manager';
@@ -154,7 +174,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             throw new RuntimeException('Select a valid requesting Manager / Training Manager.');
 
         // For Manager logins, Downsize / Suspension is restricted server-side to their own team.
-        $isDownsizeSuspension = in_array($reason, ['Downsize', 'Suspension'], true);
+        $isDownsizeSuspension = in_array($reason, ['Downsize', 'Suspension', 'Other – Move to Training', 'Move to Training'], true);
         $sourceManagerId = (($isManager || $isTrainingManager) && $isDownsizeSuspension)
             ? $uid
             : (int) ($_POST['source_manager_id'] ?? 0);
@@ -188,6 +208,30 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $employee = $q->fetch(PDO::FETCH_ASSOC);
         if (!$employee)
             throw new RuntimeException('Selected employee is not available.');
+
+        // Prevent duplicate movement requests for the same employee while any
+        // earlier movement is awaiting approval, regardless of which Manager
+        // submitted it or whether it is a cross-manager / training movement.
+        $pendingMovementCheck = $pdo->prepare("
+            SELECT mr.request_code, mr.approval_stage, requester.name AS requested_by_name
+            FROM movement_requests mr
+            LEFT JOIN users requester ON requester.id = mr.requested_by
+            WHERE mr.employee_id = ?
+              AND LOWER(TRIM(COALESCE(mr.approval_stage, ''))) IN
+                  ('pending_manager', 'pending_training', 'pending_final')
+            ORDER BY mr.id DESC
+            LIMIT 1
+        ");
+        $pendingMovementCheck->execute([$employeeId]);
+        $existingPendingMovement = $pendingMovementCheck->fetch(PDO::FETCH_ASSOC);
+        if ($existingPendingMovement) {
+            $pendingStage = ucwords(str_replace('_', ' ', (string)$existingPendingMovement['approval_stage']));
+            throw new RuntimeException(
+                'A movement request for this employee is already pending (' .
+                (string)$existingPendingMovement['request_code'] . ', ' . $pendingStage .
+                '). Please wait until it is approved or rejected before submitting another request.'
+            );
+        }
 
         $sourceTlName = '';
         $sourceProcessName = '';
@@ -299,11 +343,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             if ($sourceRole === 'training_manager') {
-                $targetTrainingManagerId = $sourceManagerId;
-                // A Training Manager must not approve their own submitted request.
-                $stage = ($role === 'training_manager' && $sourceManagerId === $uid)
-                    ? 'pending_final'
-                    : 'pending_training';
+                // Training Manager -> Operations: the selected destination Manager
+                // must review first, for Replacement and Bench as well as other moves.
+                $targetTrainingManagerId = null;
+                $stage = 'pending_manager';
             } elseif ($sourceManagerId !== $requestManagerId) {
                 $stage = 'pending_manager';
             } else {
@@ -328,7 +371,44 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 throw new RuntimeException('Select the employee current TL.');
             $sourceTlName = (string) $srcTl['tl_name'];
 
-            if ($sourceRole === 'training_manager') {
+            if ($reason === 'Move to Training') {
+                // Move an existing operational employee into a selected Training Manager / TL.
+                if ($sourceRole !== 'manager') {
+                    throw new RuntimeException('Move to Training is available only for employees currently under an operational Manager.');
+                }
+                if (!$sourceProcessId) {
+                    throw new RuntimeException('Select the employee current Process.');
+                }
+                $q = $pdo->prepare("SELECT p.process_name FROM process_master p JOIN tl_process_mapping x ON x.process_id=p.id WHERE p.id=? AND x.tl_id=? AND p.is_active=1");
+                $q->execute([$sourceProcessId, $sourceTlId]);
+                $sourceProcessName = (string) ($q->fetchColumn() ?: '');
+                if (!$sourceProcessName || strcasecmp($sourceProcessName, (string) $employee['process_name']) !== 0) {
+                    throw new RuntimeException('Select the employee current Process.');
+                }
+                $targetTrainingManagerId = (int) ($_POST['target_training_manager_id'] ?? 0);
+                $q = $pdo->prepare("SELECT id FROM users WHERE id=? AND role='training_manager' AND is_active=1");
+                $q->execute([$targetTrainingManagerId]);
+                if (!$q->fetchColumn()) {
+                    throw new RuntimeException('Select a valid Training Manager.');
+                }
+                $targetTlId = (int) ($_POST['target_training_tl_id'] ?? 0);
+                $q = $pdo->prepare("SELECT tl_name FROM tl_master WHERE id=? AND manager_id=? AND is_active=1");
+                $q->execute([$targetTlId, $targetTrainingManagerId]);
+                $targetTlName = (string) ($q->fetchColumn() ?: '');
+                if (!$targetTlName) {
+                    throw new RuntimeException('Select a Training TL under the selected Training Manager.');
+                }
+                $targetManagerId = $targetTrainingManagerId;
+                $newProcessName = 'Training';
+                $newProcessCode = null;
+                $newStatus = 'Training';
+                $newRole = $employee['employee_role'];
+                $newShift = $employee['shift_time'];
+                $workingDays = $employee['working_days'];
+                $weekOffs = $employee['week_offs'];
+                // Training Manager reviews first, followed by Final Approver.
+                $stage = 'pending_training';
+            } elseif ($sourceRole === 'training_manager') {
                 // Training Manager source membership is determined by manager_id and TL,
                 // not by process_name/status. Employees can have operational process names
                 // and Working status while still reporting to the Training Manager.
@@ -413,8 +493,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($code === null) {
             throw new RuntimeException('Could not generate a unique movement request code. Please try again.');
         }
-        $columns = ['request_code', 'employee_id', 'requested_by', 'current_manager_id', 'target_manager_id', 'movement_reason', 'movement_date', 'new_designation', 'new_department', 'new_role', 'new_process_name', 'new_process_code', 'new_system_expertise', 'new_destinations', 'new_status', 'new_seat_number', 'new_tl_name', 'new_shift_time', 'new_working_days', 'new_week_offs', 'new_floor_id', 'new_block_id', 'approval_stage', 'target_training_manager_id', 'source_manager_id', 'source_process_id', 'resource_role', 'target_tl_id', 'source_tl_id'];
-        $values = [$code, $employeeId ?: null, $uid, $employee['manager_id'] ?? $sourceManagerId, $targetManagerId, $reason, $moveDate, $newDesignation, $newDepartment, $newRole, $newProcessName, $newProcessCode, $newSystem, $newDestinations, $newStatus, $newSeat, $targetTlName, $newShift, $workingDays, $weekOffs, $floorId, $blockId, $stage, $targetTrainingManagerId, $sourceManagerId ?: null, $sourceProcessId ?: null, $resourceRole ?: null, $targetTlId ?: null, $sourceTlId ?: null];
+        $columns = ['request_code', 'employee_id', 'requested_by', 'current_manager_id', 'target_manager_id', 'movement_reason', 'movement_remark', 'movement_date', 'new_designation', 'new_department', 'new_role', 'new_process_name', 'new_process_code', 'new_system_expertise', 'new_destinations', 'new_status', 'new_seat_number', 'new_tl_name', 'new_shift_time', 'new_working_days', 'new_week_offs', 'new_floor_id', 'new_block_id', 'approval_stage', 'target_training_manager_id', 'source_manager_id', 'source_process_id', 'resource_role', 'target_tl_id', 'source_tl_id'];
+        $values = [$code, $employeeId ?: null, $uid, $employee['manager_id'] ?? $sourceManagerId, $targetManagerId, $reason, $movementRemark, $moveDate, $newDesignation, $newDepartment, $newRole, $newProcessName, $newProcessCode, $newSystem, $newDestinations, $newStatus, $newSeat, $targetTlName, $newShift, $workingDays, $weekOffs, $floorId, $blockId, $stage, $targetTrainingManagerId, $sourceManagerId ?: null, $sourceProcessId ?: null, $resourceRole ?: null, $targetTlId ?: null, $sourceTlId ?: null];
         $pdo->prepare('INSERT INTO movement_requests (' . implode(',', $columns) . ') VALUES (' . implode(',', array_fill(0, count($columns), '?')) . ')')->execute($values);
 
         try {
@@ -464,6 +544,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             );
         } catch (Throwable $mailError) {
             error_log('UNIRE RMS movement submission email failed: ' . $mailError->getMessage());
+        }
+        // Bitrix24 delivery is independent from email and cannot block the movement request.
+        try {
+            $bitrixRecipients = $reviewerIds ?: array_merge([$targetManagerId, $sourceManagerId], app_final_approver_ids($pdo));
+            app_bitrix_notify($pdo, 'new_movement', "New movement request {$code}", app_movement_email_summary($mailMovement) .
+                "Submitted By: " . (string)($user['name'] ?? '') . "\nApproval Stage: " . ucwords(str_replace('_', ' ', $stage)), $bitrixRecipients);
+        } catch (Throwable $bitrixError) {
+            error_log('UNIRE RMS movement submission Bitrix24 failed: ' . $bitrixError->getMessage());
         }
         $submittedCode = $code;
         $msg = "Movement request $code submitted successfully.";
@@ -529,7 +617,14 @@ layout_header('Employee Movement');
                 <option>Bench</option>
                 <option>Downsize</option>
                 <option>Suspension</option>
+                <option>Other – Move to Training</option>
+                <option>Move to Training</option>
             </select></div>
+        <div class="col-md-8" id="movementRemarkWrap" style="display:none">
+            <label class="form-label" for="movementRemark">Remark <span class="text-danger">*</span></label>
+            <textarea class="form-control" name="movement_remark" id="movementRemark" rows="2" maxlength="2000" placeholder="Enter reason for moving this employee to Training"></textarea>
+            <small class="text-muted">Mandatory for Move to Training and Other – Move to Training.</small>
+        </div>
         <div class="col-md-4" id="requestManagerWrap"><label class="form-label">Requesting Manager</label>
             <select class="form-select" name="request_manager_id" id="requestManager" <?= ($isManager || $isTrainingManager) ? 'disabled' : '' ?> required>
                 <option value="">Select Manager</option><?php foreach ($managers as $m): ?>
@@ -707,6 +802,7 @@ layout_header('Employee Movement');
                     <th>Employee</th>
                     <th>Request Code</th>
                     <th>Reason</th>
+                    <th>Remark</th>
                     <th>From Manager</th>
                     <th>Requested By</th>
                     <th>To Manager</th>
@@ -722,6 +818,7 @@ layout_header('Employee Movement');
                                 class="text-muted"><?= e($historyRow['emp_code'] ?: '—') ?></small></td>
                         <td><?= e($historyRow['request_code']) ?></td>
                         <td><?= e($historyRow['movement_reason']) ?></td>
+                        <td><?= e($historyRow['movement_remark'] ?: '—') ?></td>
                         <td><?= e($historyRow['source_manager_name'] ?: '—') ?></td>
                         <td><?= e($historyRow['requested_by_name'] ?: '—') ?></td>
                         <td><?= e($historyRow['target_manager_name'] ?: '—') ?></td>
@@ -744,7 +841,7 @@ layout_header('Employee Movement');
                 <?php endforeach; ?>
                 <?php if (!$movementHistory): ?>
                     <tr>
-                        <td colspan="9" class="text-center text-muted py-4">No movement history found for this
+                        <td colspan="10" class="text-center text-muted py-4">No movement history found for this
                             period/search.</td>
                     </tr><?php endif; ?>
             </tbody>
@@ -761,7 +858,7 @@ layout_header('Employee Movement');
         const reason = $('reason'), manager = $('requestManager'), sourceManager = $('sourceManager'), targetManager = $('targetManager'), sourceTl = $('sourceTl'), sourceProcess = $('sourceProcess'), resourceRole = $('resourceRole'), employee = $('employee');
         const setOptions = (el, items, placeholder, labelKey = 'tl_name', valueKey = 'id') => { el.innerHTML = ''; let first = new Option(placeholder, ''); el.add(first); items.forEach(x => el.add(new Option(x[labelKey], x[valueKey]))); };
         const selectedSourceRole = () => sourceManager.selectedOptions[0]?.dataset.role || '';
-        const isMoveToTraining = () => ['Downsize', 'Suspension'].includes(reason.value);
+        const isMoveToTraining = () => ['Downsize', 'Suspension', 'Other – Move to Training', 'Move to Training'].includes(reason.value);
         const isReplacementBench = () => ['Replacement', 'Bench'].includes(reason.value);
         function fillSource() {
             const mid = Number(sourceManager.value), role = selectedSourceRole();
@@ -816,6 +913,10 @@ layout_header('Employee Movement');
         }
         function updateUI() {
             const r = reason.value, down = isMoveToTraining(), rb = isReplacementBench();
+            const isOtherTraining = ['Other – Move to Training', 'Move to Training'].includes(r);
+            $('movementRemarkWrap').style.display = isOtherTraining ? 'block' : 'none';
+            $('movementRemark').required = isOtherTraining;
+            if (!isOtherTraining) $('movementRemark').value = '';
             $('sourceHeading').textContent = down ? 'Current Employee Details' : 'Move From';
             $('sourceManagerLabel').textContent = down ? 'Current Manager' : 'Move From Manager';
             $('sourceManager').innerHTML = '<option value="">Select Manager</option>';

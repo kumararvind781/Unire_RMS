@@ -2,13 +2,19 @@
 // Variables are supplied by layout_header():
 // $layoutUser, $currentPage and the application's PDO connection.
 
-$sidebarRole = strtolower(trim((string) ($layoutUser['role'] ?? '')));
-$sidebarRole = str_replace([' ', '-'], '_', $sidebarRole);
+$sidebarRoles = user_roles();
 
-// Treat combined labels containing "approver" as the Final Approver role.
-if (strpos($sidebarRole, 'approver') !== false) {
-    $sidebarRole = 'approver';
+// Keep the highest-level role for badge-count logic. Menu visibility itself
+// comes only from the central access controller below.
+$sidebarRole = 'manager';
+foreach (['super_admin', 'admin', 'hr', 'approver', 'training_manager', 'manager'] as $candidateRole) {
+    if (in_array($candidateRole, $sidebarRoles, true)) {
+        $sidebarRole = $candidateRole;
+        break;
+    }
 }
+$sidebarHasManager = user_has_role('manager');
+$sidebarHasApprover = user_has_role('approver');
 
 $sidebarLinks = [
     ['href' => 'index.php', 'label' => 'Dashboard', 'icon' => '▦'],
@@ -27,7 +33,9 @@ $sidebarLinks = [
     ['href' => 'email_settings.php', 'label' => 'Email Settings', 'icon' => '✉'],
     ['href' => 'users.php', 'label' => 'User Management', 'icon' => '♧'],
     ['href' => 'audit.php', 'label' => 'Audit Logs', 'icon' => '◷'],
-    ['href' => 'resource_audit.php', 'label' => 'Resource Data Audit', 'icon' => '⌕']
+    ['href' => 'resource_audit.php', 'label' => 'Resource Data Audit', 'icon' => '⌕'],
+    ['href' => 'bitrix24_settings.php', 'label' => 'Bitrix24 Settings', 'icon' => '◈'],
+    ['href' => 'access_management.php', 'label' => 'Access Management', 'icon' => '🔐']
 ];
 
 // Count only requests currently awaiting a decision from the logged-in user.
@@ -163,36 +171,8 @@ try {
     $pendingRequestCount = 0;
 }
 
-// Sidebar visibility only. This does not change backend/page-level permissions.
-$sidebarMaxItemByRole = [
-    'manager' => 4,
-    'training_manager' => 5,
-    'approver' => 10,
-    'admin' => 13,
-    'hr' => 13,
-    'super_admin' => 17
-];
-
-$sidebarMaxItem = $sidebarMaxItemByRole[$sidebarRole] ?? 0;
-
-// Use explicit menu permissions for HR. HR needs All Requests and Process
-// Management, but must not see Employee Movement or New Team Member Request.
-// Explicit indexes also prevent HR from inheriting the Admin-only Master menu.
-if ($sidebarRole === 'hr') {
-    $sidebarAllowedItems = [1, 2, 4, 6, 7, 8, 9, 10, 11, 12];
-} elseif ($sidebarRole === 'approver') {
-    // Final Approver should not see New Team Member Request, Add New Resource,
-    // Bulk Upload, or Exit & Leave Management. Keep All Requests and Final Approval.
-    $sidebarAllowedItems = [1, 2, 4, 9, 10];
-} else {
-    $sidebarAllowedItems = range(1, $sidebarMaxItem);
-}
-
-// A Manager with Final Approval permission keeps Manager tabs and additionally
-// receives company-wide All Requests and Final Approval tabs.
-if ($sidebarCanFinalApprove && $sidebarRole === 'manager') {
-    $sidebarAllowedItems = array_values(array_unique(array_merge($sidebarAllowedItems, [9, 10])));
-}
+// All sidebar visibility is resolved centrally. Keep menu indexes stable.
+$sidebarAllowedItems = access_sidebar_items();
 
 echo '<aside class="app-sidebar">';
 echo '<div class="sidebar-caption">WORKSPACE</div>';

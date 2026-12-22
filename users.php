@@ -33,7 +33,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $pass = (string)($_POST['password'] ?? '');
             $managerId = (int)($_POST['manager_id'] ?? 0);
             $canFinalApprove = !empty($_POST['can_final_approve']) ? 1 : 0;
-            $allowedRoles = ['admin', 'hr', 'approver', 'manager', 'training_manager'];
+            $allowedRoles = ['admin', 'hr', 'approver', 'manager', 'training_manager', 'viewer'];
 
             if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
                 throw new RuntimeException('Enter a valid name and email address.');
@@ -84,7 +84,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $password = (string)($_POST['password'] ?? '');
             $managerId = (int)($_POST['manager_id'] ?? 0);
             $canFinalApprove = !empty($_POST['can_final_approve']) ? 1 : 0;
-            $allowedRoles = ['super_admin', 'admin', 'hr', 'approver', 'manager', 'training_manager'];
+            $allowedRoles = ['super_admin', 'admin', 'hr', 'approver', 'manager', 'training_manager', 'viewer'];
 
             if ($id < 1 || $name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
                 throw new RuntimeException('Enter valid user details.');
@@ -265,7 +265,7 @@ layout_header('User Management');
         <div class="col-md-2">
             <label class="form-label">Role</label>
             <select class="form-select" name="role" required>
-                <?php foreach (['admin', 'hr', 'approver', 'manager', 'training_manager'] as $r): ?>
+                <?php foreach (['admin', 'hr', 'approver', 'manager', 'training_manager', 'viewer'] as $r): ?>
                     <option value="<?= e($r) ?>"><?= e(ucwords(str_replace('_', ' ', $r))) ?></option>
                 <?php endforeach; ?>
             </select>
@@ -380,7 +380,7 @@ layout_header('User Management');
                                     <div class="col-md-4">
                                         <label class="form-label">Role</label>
                                         <select class="form-select form-select-sm" name="role" required>
-                                            <?php foreach (['super_admin', 'admin', 'hr', 'approver', 'manager', 'training_manager'] as $r): ?>
+                                            <?php foreach (['super_admin', 'admin', 'hr', 'approver', 'manager', 'training_manager', 'viewer'] as $r): ?>
                                                 <option value="<?= e($r) ?>" <?= $u['role'] === $r ? 'selected' : '' ?>>
                                                     <?= e(ucwords(str_replace('_', ' ', $r))) ?>
                                                 </option>

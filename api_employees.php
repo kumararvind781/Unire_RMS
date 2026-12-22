@@ -5,7 +5,7 @@ header('Content-Type: application/json; charset=utf-8');
 
 $user = current_user();
 $requestedManagerId = (int)($_GET['manager_id'] ?? 0);
-if (($user['role'] ?? '') === 'manager') {
+if (user_is_manager_only()) {
     $managerId = (int)$user['id'];
 } else {
     $managerId = $requestedManagerId;

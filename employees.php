@@ -29,7 +29,7 @@ $args = [];
 // A Manager's active directory contains only Working and Bench employees.
 // Resigned employees are handed over to HR immediately and remain in HR history,
 // not in the Manager's team list or movement picker.
-if ($role === 'manager') {
+if (user_is_manager_only()) {
     // Managers see active Working/Bench resources plus Notice Period employees
     // from their own team. Notice Period rows are pinned to the top below.
     $sql .= " AND (
@@ -126,8 +126,8 @@ if($filterManager>0){$prSql.=' AND manager_id=?';$prArgs[]=$filterManager;}
 if($filterTl!==''){$prSql.=' AND tl_name=?';$prArgs[]=$filterTl;}
 $prSql.=' ORDER BY process_name';$prStmt=$pdo->prepare($prSql);$prStmt->execute($prArgs);$filterProcesses=$prStmt->fetchAll(PDO::FETCH_COLUMN);
 
-$canMove = in_array($role, ['manager', 'training_manager', 'admin', 'super_admin', 'approver', 'hr'], true);
-$canEditAny = in_array($role, ['admin', 'super_admin', 'hr'], true);
+$canMove = user_has_any_role(['manager', 'training_manager', 'admin', 'super_admin', 'approver', 'hr']);
+$canEditAny = user_has_any_role(['admin', 'super_admin', 'hr']);
 
 layout_header('All Employees');
 ?>
@@ -258,12 +258,12 @@ layout_header('All Employees');
                     $isNoticePeriodRecord = $normalizedEmployeeStatus === 'notice period';
                     $isResignedRecord = $normalizedEmployeeStatus === 'resigned'
                         || strtolower(trim((string)($r['exit_case'] ?? ''))) === 'resigned';
-                    $showResignedHighlight = $isResignedRecord && in_array($role, ['admin', 'hr', 'super_admin'], true);
+                    $showResignedHighlight = $isResignedRecord && user_has_any_role(['admin', 'hr', 'super_admin']);
                     $employeeRowClass = $isNoticePeriodRecord
                         ? 'employee-notice-period-row'
                         : ($showResignedHighlight ? 'employee-resigned-row' : '');
                     $isOwnTeam = (int) ($r['manager_id'] ?? 0) === $userId;
-                    $canEdit = $canEditAny || (in_array($role, ['manager', 'training_manager'], true) && $isOwnTeam);
+                    $canEdit = $canEditAny || (user_has_any_role(['manager', 'training_manager']) && $isOwnTeam);
                     $viewData = [
                         'Employee Code' => $r['emp_code'] ?? '',
                         'Name' => $r['name'] ?? '',
@@ -362,7 +362,7 @@ layout_header('All Employees');
                     <?= csrf_field() ?>
                     <input type="hidden" name="employee_id" id="qmEmployeeId">
                     <input type="hidden" name="request_manager_id" id="qmRequestManager"
-                        value="<?= in_array($role, ['manager', 'training_manager'], true) ? $userId : '' ?>">
+                        value="<?= user_has_any_role(['manager', 'training_manager']) ? $userId : '' ?>">
                     <input type="hidden" name="source_manager_id" id="qmSourceManager">
                     <input type="hidden" name="source_tl_id" id="qmSourceTl">
                     <input type="hidden" name="source_process_id" id="qmSourceProcess">
@@ -378,9 +378,11 @@ layout_header('All Employees');
                                 <option>Bench</option>
                                 <option>Downsize</option>
                                 <option>Suspension</option>
+                                <option>Move to Training</option>
                             </select></div>
                         <div class="col-md-6"><label class="form-label">Move Date</label><input class="form-control"
                                 type="date" name="movement_date" value="<?= e(date('Y-m-d')) ?>" required></div>
+                        <div class="col-12 qm-training-remark" style="display:none"><label class="form-label">Remark <span class="text-danger">*</span></label><textarea class="form-control" name="movement_remark" id="qmMovementRemark" rows="3" maxlength="2000" placeholder="Enter reason for moving this employee to Training"></textarea><small class="text-muted">Mandatory for Move to Training.</small></div>
                         <div class="col-md-6 qm-dest-operational" style="display:none"><label
                                 class="form-label">Destination TL</label><select class="form-select" name="target_tl_id"
                                 id="qmTargetTl">
@@ -503,21 +505,26 @@ layout_header('All Employees');
             document.getElementById('quickMoveMessage').innerHTML = '';
             const reason = document.getElementById('qmReason');
             function toggle() {
-                const r = reason.value, down = ['Downsize', 'Suspension'].includes(r), replacement = ['Replacement', 'Bench'].includes(r);
+                const r = reason.value, down = ['Downsize', 'Suspension'].includes(r), moveToTraining = r === 'Move to Training', replacement = ['Replacement', 'Bench'].includes(r);
                 const managerSelectRequired = quickMoveData.role !== 'manager';
+                const trainingRemark = document.getElementById('qmMovementRemark');
+                const trainingRemarkWrap = document.querySelector('.qm-training-remark');
+                trainingRemarkWrap.style.display = moveToTraining ? 'block' : 'none';
+                trainingRemark.required = moveToTraining;
+                if (!moveToTraining) trainingRemark.value = '';
                 document.querySelectorAll('.qm-dest-operational').forEach(x => x.style.display = (!down && !managerSelectRequired ? 'block' : 'none'));
                 // For Downsize/Suspension, the destination depends on the employee's source team:
                 // operational employee -> Training Manager; Training Manager employee -> operational Manager.
-                document.querySelectorAll('.qm-dest-training').forEach(x => x.style.display = (down && !e.training_source ? 'block' : 'none'));
-                document.querySelectorAll('.qm-dest-manager').forEach(x => x.style.display = ((!down && managerSelectRequired) || (down && e.training_source) ? 'block' : 'none'));
+                document.querySelectorAll('.qm-dest-training').forEach(x => x.style.display = ((down && !e.training_source) || (moveToTraining && !e.training_source) ? 'block' : 'none'));
+                document.querySelectorAll('.qm-dest-manager').forEach(x => x.style.display = (!moveToTraining && ((!down && managerSelectRequired) || (down && e.training_source)) ? 'block' : 'none'));
                 // Bench and Replacement both require allocation details.
                 document.querySelectorAll('.qm-replacement-extra').forEach(x => x.style.display = replacement ? 'block' : 'none');
                 const allocationHeading = document.querySelector('#quickMoveModal .qm-replacement-extra h6');
                 if (allocationHeading) {
                     allocationHeading.textContent = r === 'Bench' ? 'Bench Allocation Details' : 'Replacement Allocation Details';
                 }
-                const useDestinationManager = (!down && managerSelectRequired) || (down && e.training_source);
-                const useRequesterTl = !down && !managerSelectRequired;
+                const useDestinationManager = !moveToTraining && ((!down && managerSelectRequired) || (down && e.training_source));
+                const useRequesterTl = !down && !moveToTraining && !managerSelectRequired;
 
                 // Only controls in the visible destination branch may be required/enabled.
                 // Hidden required controls otherwise block the browser before AJAX is called.
@@ -526,14 +533,14 @@ layout_header('All Employees');
                 document.getElementById('qmDestinationManager').required = useDestinationManager;
                 document.getElementById('qmDestinationTl').required = useDestinationManager;
                 document.getElementById('qmDestinationProcess').required = useDestinationManager;
-                document.getElementById('qmTrainingManager').required = down && !e.training_source;
-                document.getElementById('qmTrainingTl').required = down && !e.training_source;
+                document.getElementById('qmTrainingManager').required = (down || moveToTraining) && !e.training_source;
+                document.getElementById('qmTrainingTl').required = (down || moveToTraining) && !e.training_source;
 
                 // Disable hidden duplicate destination controls so FormData sends one target_tl_id/process_id.
                 document.getElementById('qmTargetTl').disabled = !useRequesterTl;
                 document.getElementById('qmTargetProcess').disabled = !useRequesterTl;
-                document.getElementById('qmTrainingManager').disabled = !(down && !e.training_source);
-                document.getElementById('qmTrainingTl').disabled = !(down && !e.training_source);
+                document.getElementById('qmTrainingManager').disabled = !((down || moveToTraining) && !e.training_source);
+                document.getElementById('qmTrainingTl').disabled = !((down || moveToTraining) && !e.training_source);
                 document.getElementById('qmDestinationManager').disabled = !useDestinationManager;
                 document.getElementById('qmDestinationTl').disabled = !useDestinationManager;
                 document.getElementById('qmDestinationProcess').disabled = !useDestinationManager;

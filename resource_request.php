@@ -7,8 +7,8 @@ roles(['manager', 'training_manager', 'super_admin', 'admin', 'hr', 'approver'])
 
 $user = current_user();
 $role = (string)$user['role'];
-$isManager = ($role === 'manager');
-$isTrainingManager = ($role === 'training_manager');
+$isManager = user_has_role('manager');
+$isTrainingManager = user_has_role('training_manager');
 
 $shiftPresets = [
     '09:30|18:30' => '09:30 AM - 06:30 PM',

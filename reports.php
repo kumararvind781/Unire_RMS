@@ -6,15 +6,15 @@ $role=(string)$user['role'];
 $managers=$pdo->query("SELECT id,name FROM users WHERE role IN ('manager','training_manager') AND is_active=1 ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
 $optionWhere = " WHERE process_name IS NOT NULL AND TRIM(process_name)<>''";
 $optionParams = [];
-if(in_array($role,['manager','training_manager'],true)){ $optionWhere .= ' AND manager_id=?'; $optionParams[]=(int)$user['id']; }
+if(user_is_manager_scoped()){ $optionWhere .= ' AND manager_id=?'; $optionParams[]=(int)$user['id']; }
 $processStmt=$pdo->prepare("SELECT DISTINCT process_name FROM employees".$optionWhere." ORDER BY process_name");
 $processStmt->execute($optionParams); $processes=$processStmt->fetchAll(PDO::FETCH_COLUMN);
 $tlWhere = " WHERE tl_name IS NOT NULL AND TRIM(tl_name)<>''";
-if(in_array($role,['manager','training_manager'],true)){ $tlWhere .= ' AND manager_id=?'; }
+if(user_is_manager_scoped()){ $tlWhere .= ' AND manager_id=?'; }
 $tlStmt=$pdo->prepare("SELECT DISTINCT tl_name FROM employees".$tlWhere." ORDER BY tl_name");
 $tlStmt->execute($optionParams); $tls=$tlStmt->fetchAll(PDO::FETCH_COLUMN);
 $where=[];$params=[];
-if($role==='manager'||$role==='training_manager'){ $where[]='e.manager_id=?';$params[]=(int)$user['id']; }
+if(user_is_manager_scoped()){ $where[]='e.manager_id=?';$params[]=(int)$user['id']; }
 $effectiveBillingSql = app_effective_billing_type_sql('e', 'u');
 foreach(['manager_id'=>'e.manager_id','tl_name'=>'e.tl_name','process_name'=>'e.process_name','status'=>'e.status'] as $key=>$col){ if(isset($_GET[$key]) && $_GET[$key]!==''){ $where[]="$col=?";$params[]=$_GET[$key]; } }
 if(isset($_GET['billing_type']) && $_GET['billing_type']!==''){ $where[]="$effectiveBillingSql=?";$params[]=$_GET['billing_type']; }
@@ -51,7 +51,7 @@ layout_header('Reports');
 <div class="content-card">
 <form class="row g-2 mb-3" method="get">
 <div class="col-lg-2"><input class="form-control" name="q" placeholder="Employee / Manager / TL / Process / Code" value="<?=e($_GET['q']??'')?>"></div>
-<?php if(!in_array($role,['manager','training_manager'],true)): ?><div class="col-lg-2"><select class="form-select" name="manager_id"><option value="">All Managers</option><?php foreach($managers as $m):?><option value="<?= (int)$m['id']?>" <?=($_GET['manager_id']??'')==(string)$m['id']?'selected':''?>><?=e($m['name'])?></option><?php endforeach;?></select></div><?php endif;?>
+<?php if(!user_is_manager_scoped()): ?><div class="col-lg-2"><select class="form-select" name="manager_id"><option value="">All Managers</option><?php foreach($managers as $m):?><option value="<?= (int)$m['id']?>" <?=($_GET['manager_id']??'')==(string)$m['id']?'selected':''?>><?=e($m['name'])?></option><?php endforeach;?></select></div><?php endif;?>
 <div class="col-lg-2"><select class="form-select" name="tl_name"><option value="">All TLs</option><?php foreach($tls as $t):?><option value="<?=e($t)?>" <?=($_GET['tl_name']??'')===$t?'selected':''?>><?=e($t)?></option><?php endforeach;?></select></div>
 <div class="col-lg-2"><select class="form-select" name="process_name"><option value="">All Processes</option><?php foreach($processes as $p):?><option value="<?=e($p)?>" <?=($_GET['process_name']??'')===$p?'selected':''?>><?=e($p)?></option><?php endforeach;?></select></div>
 <div class="col-lg-2"><select class="form-select" name="status"><option value="">All Employee Statuses</option><?php foreach(['Working','Bench','Training','New Joining','Rejoin','Resigned','About to Leave','Absconding','Long Leave','Left'] as $v):?><option value="<?=e($v)?>" <?=($_GET['status']??'')===$v?'selected':''?>><?=e($v)?></option><?php endforeach;?></select></div>

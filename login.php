@@ -26,6 +26,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'name' => $u['name'],
             'email' => $u['email'],
             'role' => $u['role'],
+            'can_final_approve' => (int)($u['can_final_approve'] ?? 0),
             'manager_id' => $u['manager_id']
         ];
         redirect('index.php');

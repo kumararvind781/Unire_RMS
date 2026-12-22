@@ -28,13 +28,13 @@ if ($id) {
     if (!$row) {
         exit('Employee not found.');
     }
-    if (in_array(current_user()['role'], ['manager','training_manager'], true) && (int)$row['manager_id'] !== (int)current_user()['id']) {
+    if (user_has_any_role(['manager','training_manager']) && (int)$row['manager_id'] !== (int)current_user()['id']) {
         http_response_code(403);
         exit('Access denied.');
     }
     // Once a Manager nominates an employee as Resigned, HR owns the exit workflow.
     // Prevent direct URL access from editing that employee or changing the status back.
-    if (in_array((current_user()['role'] ?? ''), ['manager','training_manager'], true) && in_array((string)($row['status'] ?? ''), ['Resigned','Left','Absconding','Long Leave','Asked to Leave','Terminated'], true)) {
+    if (user_has_any_role(['manager','training_manager']) && in_array((string)($row['status'] ?? ''), ['Resigned','Left','Absconding','Long Leave','Asked to Leave','Terminated'], true)) {
         http_response_code(403);
         exit('This employee has been handed over to HR for exit processing.');
     }
@@ -297,7 +297,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $data['week_offs'] = $weekOffs ? implode(', ', $weekOffs) : null;
 
 
-    if (in_array(current_user()['role'], ['manager','training_manager'], true)) {
+    if (user_has_any_role(['manager','training_manager'])) {
         if (!$id) {
             http_response_code(403);
             exit('Managers cannot create new employees.');
@@ -479,7 +479,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $data['process_name'] = $validProcess['process_name'];
     $data['process_code'] = $validProcess['process_code'];
 
-    if (in_array(current_user()['role'], ['manager','training_manager'], true)) {
+    if (user_has_any_role(['manager','training_manager'])) {
         $data['manager_id'] = $row['manager_id'];
         $data['tl_name'] = $row['tl_name'];
         $data['process_name'] = $row['process_name'];
@@ -662,19 +662,19 @@ layout_header($layoutTitle);
 
         <div class="col-md-4">
             <label class="form-label required">EMP Code</label>
-            <input class="form-control" name="emp_code" value="<?= e($row['emp_code'] ?? '') ?>" required <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'readonly' : '' ?>>
+            <input class="form-control" name="emp_code" value="<?= e($row['emp_code'] ?? '') ?>" required <?= user_has_any_role(['manager','training_manager']) ? 'readonly' : '' ?>>
         </div>
         <div class="col-md-8">
             <label class="form-label required">Employee Name</label>
-            <input class="form-control" name="name" value="<?= e($row['name'] ?? '') ?>" required <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'readonly' : '' ?>>
+            <input class="form-control" name="name" value="<?= e($row['name'] ?? '') ?>" required <?= user_has_any_role(['manager','training_manager']) ? 'readonly' : '' ?>>
         </div>
         <div class="col-md-4">
             <label class="form-label required">Date of Joining</label>
-            <input class="form-control" type="date" name="doj" value="<?= e($row['doj'] ?? '') ?>" required <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'readonly' : '' ?>>
+            <input class="form-control" type="date" name="doj" value="<?= e($row['doj'] ?? '') ?>" required <?= user_has_any_role(['manager','training_manager']) ? 'readonly' : '' ?>>
         </div>
         <div class="col-md-4">
             <label class="form-label required">Manager</label>
-            <select class="form-select" name="manager_id" id="managerSelect" required <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'disabled' : '' ?>>
+            <select class="form-select" name="manager_id" id="managerSelect" required <?= user_has_any_role(['manager','training_manager']) ? 'disabled' : '' ?>>
                 <option value="">Select Manager</option>
                 <?php foreach ($managers as $m): ?>
                     <option value="<?= (int)$m['id'] ?>" data-role="<?= e($m['role']) ?>" <?= $selectedManagerId === (int)$m['id'] ? 'selected' : '' ?>>
@@ -682,16 +682,16 @@ layout_header($layoutTitle);
                     </option>
                 <?php endforeach; ?>
             </select>
-            <?php if (in_array(current_user()['role'], ['manager','training_manager'], true)): ?>
+            <?php if (user_has_any_role(['manager','training_manager'])): ?>
                 <input type="hidden" name="manager_id" value="<?= $selectedManagerId ?>">
             <?php endif; ?>
         </div>
         <div class="col-md-4">
             <label class="form-label">TL Name <small class="text-muted">(Optional for direct Manager reporting)</small></label>
-            <select class="form-select" name="tl_id" id="tlSelect" <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'disabled' : '' ?>>
+            <select class="form-select" name="tl_id" id="tlSelect" <?= user_has_any_role(['manager','training_manager']) ? 'disabled' : '' ?>>
                 <option value="">Select TL</option>
             </select>
-            <?php if (in_array(current_user()['role'], ['manager','training_manager'], true)): ?>
+            <?php if (user_has_any_role(['manager','training_manager'])): ?>
                 <input type="hidden" name="tl_id" value="<?= $selectedTlId ?>">
             <?php endif; ?>
         </div>
@@ -734,13 +734,13 @@ layout_header($layoutTitle);
 
         <div class="col-md-6">
             <label class="form-label required">Process Name</label>
-            <select class="form-select" name="process_name" id="processSelect" required <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'disabled' : '' ?>>
+            <select class="form-select" name="process_name" id="processSelect" required <?= user_has_any_role(['manager','training_manager']) ? 'disabled' : '' ?>>
                 <option value="">Select Process</option>
             </select>
         </div>
         <div class="col-md-6">
             <label class="form-label required">Process Code</label>
-            <input class="form-control" name="process_code" id="processCode" <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'disabled' : '' ?>
+            <input class="form-control" name="process_code" id="processCode" <?= user_has_any_role(['manager','training_manager']) ? 'disabled' : '' ?>
                    value="<?= e($row['process_code'] ?? '') ?>" readonly required>
         </div>
         <div class="col-md-6">
@@ -870,7 +870,7 @@ layout_header($layoutTitle);
         </div>
         <div class="col-md-4" id="billingTypeWrap">
             <label class="form-label">Billing Type</label>
-            <select class="form-select" name="billing_type" id="billingType" <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'disabled' : '' ?>>
+            <select class="form-select" name="billing_type" id="billingType" <?= user_has_any_role(['manager','training_manager']) ? 'disabled' : '' ?>>
                 <option value="Billable" <?= $displayBillingType === 'Billable' ? 'selected' : '' ?>>Billable</option>
                 <option value="Non-Billable" <?= $displayBillingType === 'Non-Billable' ? 'selected' : '' ?>>Non-Billable</option>
                 <option value="Management Resource" <?= $displayBillingType === 'Management Resource' ? 'selected' : '' ?>>Management Resource</option>
@@ -879,7 +879,7 @@ layout_header($layoutTitle);
         </div>
         <div class="col-md-4" id="leftDateWrap" style="<?= ($row['status'] ?? '') === 'Left' ? '' : 'display:none;' ?>">
             <label class="form-label required">Left Date</label>
-            <input class="form-control" type="date" name="left_date" id="leftDate" <?= in_array(current_user()['role'], ['manager','training_manager'], true) ? 'disabled' : '' ?> value="<?= e($row['left_date'] ?? '') ?>">
+            <input class="form-control" type="date" name="left_date" id="leftDate" <?= user_has_any_role(['manager','training_manager']) ? 'disabled' : '' ?> value="<?= e($row['left_date'] ?? '') ?>">
         </div>
         <div class="col-md-4">
             <label class="form-label">Account Status (Automatic)</label>
