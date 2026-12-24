@@ -7,7 +7,10 @@ $sidebarRoles = user_roles();
 // Keep the highest-level role for badge-count logic. Menu visibility itself
 // comes only from the central access controller below.
 $sidebarRole = 'manager';
-foreach (['super_admin', 'admin', 'hr', 'approver', 'training_manager', 'manager'] as $candidateRole) {
+// For the My / Incoming Requests badge, use the user's operational approval role
+// before the generic Approver role. A Manager + Approver must see their assigned
+// manager-stage count here; company-wide final approvals are counted separately.
+foreach (['super_admin', 'admin', 'hr', 'training_manager', 'manager', 'approver'] as $candidateRole) {
     if (in_array($candidateRole, $sidebarRoles, true)) {
         $sidebarRole = $candidateRole;
         break;
