@@ -43,3 +43,6 @@ users.php
 bitrix24_settings.php
 email_settings.php
 
+error_log
+reset_admin.php
+
