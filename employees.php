@@ -26,22 +26,12 @@ $sql = "SELECT e.*,u.name AS manager_name,{$effectiveBillingSql} AS effective_bi
 // Changing an employee's role must not hide the employee from this page.
 
 $args = [];
-// A Manager's active directory contains only Working and Bench employees.
-// Resigned employees are handed over to HR immediately and remain in HR history,
-// not in the Manager's team list or movement picker.
+// Keep the full employee directory visible, including Bench, Training,
+// Notice Period and historical statuses. Only Working employees participate
+// in eligibility calculations and eligibility counts.
+// Managers retain their normal team scope.
 if (user_is_manager_only()) {
-    // Managers see active Working/Bench resources plus Notice Period employees
-    // from their own team. Notice Period rows are pinned to the top below.
-    $sql .= " AND (
-                (
-                    LOWER(TRIM(COALESCE(e.status,''))) IN ('working','bench')
-                    AND LOWER(TRIM(COALESCE(NULLIF(e.exit_case,''),'Active')))='active'
-                )
-                OR (
-                    LOWER(TRIM(COALESCE(e.status,'')))='notice period'
-                    AND e.manager_id=?
-                )
-              )";
+    $sql .= " AND e.manager_id=?";
     $args[] = $userId;
 }
 // Managers and Training Managers may view employees across all teams.
@@ -83,9 +73,13 @@ $s = $pdo->prepare($sql);
 $s->execute($args);
 $rows = $s->fetchAll(PDO::FETCH_ASSOC);
 
-// Apply Eligibility filter using the same shared movement eligibility rule.
+// Resigned and Notice Period employees remain visible in the directory,
+// but must not appear in eligibility filters or eligibility results.
 if ($filterEligibility !== '') {
     $rows = array_values(array_filter($rows, static function (array $row) use ($filterEligibility): bool {
+        if (in_array(strtolower(trim((string)($row['status'] ?? ''))), ['resigned', 'notice period'], true)) {
+            return false;
+        }
         return employee_page_movement_eligibility(
             $row['doj'] ?? null,
             $row['last_movement_date'] ?? null,
@@ -97,13 +91,22 @@ if ($filterEligibility !== '') {
 
 $eligibilityCounts = ['High' => 0, 'Medium' => 0, 'Low' => 0];
 foreach ($rows as $eligibilityRow) {
+    // Resigned and Notice Period employees remain visible but are excluded
+    // from eligibility cards and counts. Other statuses follow role rules.
+    if (in_array(strtolower(trim((string)($eligibilityRow['status'] ?? ''))), ['resigned', 'notice period'], true)) {
+        continue;
+    }
     $eligibility = employee_page_movement_eligibility(
         $eligibilityRow['doj'] ?? null,
         $eligibilityRow['last_movement_date'] ?? null,
         (string)($eligibilityRow['employee_role'] ?? ''),
         (string)($eligibilityRow['status'] ?? '')
     );
-    $eligibilityCounts[$eligibility]++;
+    // Non-Maker roles have no eligibility (empty string); do not use
+    // that value as an array key. Count only the three supported levels.
+    if (isset($eligibilityCounts[$eligibility])) {
+        $eligibilityCounts[$eligibility]++;
+    }
 }
 
 // Data used by the quick Move popup. Source employee/Manager/TL/Process are prefilled;
@@ -226,7 +229,7 @@ layout_header('All Employees');
         <div class="col-lg-2"><select class="form-select" name="tl_name"><option value="">All TLs</option><?php foreach($filterTls as $ft): ?><option value="<?= e($ft) ?>" <?= $filterTl===$ft?'selected':'' ?>><?= e($ft) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-2"><select class="form-select" name="process_name"><option value="">All Processes</option><?php foreach($filterProcesses as $fp): ?><option value="<?= e($fp) ?>" <?= $filterProcess===$fp?'selected':'' ?>><?= e($fp) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-2"><select class="form-select" name="employee_role"><option value="">All Roles</option><?php foreach($filterEmployeeRoles as $fr): ?><option value="<?= e($fr) ?>" <?= $filterEmployeeRole===$fr?'selected':'' ?>><?= e($fr) ?></option><?php endforeach; ?></select></div>
-        <div class="col-lg-1"><select class="form-select" name="status"><option value="">All Status</option><?php foreach (['Notice Period','Training','Working','Resigned','Bench'] as $x): ?><option value="<?= e($x) ?>" <?= ($_GET['status'] ?? '') === $x ? 'selected' : '' ?>><?= e($x) ?></option><?php endforeach; ?></select></div>
+        <div class="col-lg-1"><select class="form-select" name="status"><option value="">All Status</option><?php foreach (['Notice Period','Training','Working','Bench','Resigned','Left','Absconding','Long Leave','Asked to Leave','Terminated'] as $x): ?><option value="<?= e($x) ?>" <?= ($_GET['status'] ?? '') === $x ? 'selected' : '' ?>><?= e($x) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-1"><select class="form-select" name="billing_type"><option value="">All Billing</option><?php foreach(['Billable','Non-Billable','Management Resource'] as $bt): ?><option value="<?= e($bt) ?>" <?= $filterBilling===$bt?'selected':'' ?>><?= e($bt) ?></option><?php endforeach; ?></select></div>
         <div class="col-lg-1"><select class="form-select" name="eligibility"><option value="">Eligibility</option><?php foreach(['High','Medium','Low'] as $level): ?><option value="<?= e($level) ?>" <?= $filterEligibility===$level?'selected':'' ?>><?= e($level) ?></option><?php endforeach; ?></select></div>
         <div class="col-12 d-flex justify-content-end gap-2">
@@ -298,12 +301,24 @@ layout_header('All Employees');
                         <td><?= e($r['process_name'] ?? '') ?><br><small><?= e($r['process_code'] ?? '') ?></small></td>
                         <td><?= e($r['status'] ?? '') ?></td>
                         <td><?= e($r['effective_billing_type'] ?? $r['billing_type'] ?? '—') ?></td>
-                        <td><?= e(employee_page_movement_eligibility(
-                            $r['doj'] ?? null,
-                            $r['last_movement_date'] ?? null,
-                            (string)($r['employee_role'] ?? ''),
-                            (string)($r['status'] ?? '')
-                        )) ?></td>
+                        <td><?php
+                            // Resigned and Notice Period employees stay visible,
+                            // but their eligibility cell is intentionally blank.
+                            $excludedEligibilityStatus = in_array(
+                                strtolower(trim((string)($r['status'] ?? ''))),
+                                ['resigned', 'notice period'],
+                                true
+                            );
+                            $rowEligibility = !$excludedEligibilityStatus
+                                ? employee_page_movement_eligibility(
+                                    $r['doj'] ?? null,
+                                    $r['last_movement_date'] ?? null,
+                                    (string)($r['employee_role'] ?? ''),
+                                    (string)($r['status'] ?? '')
+                                )
+                                : '';
+                            echo e($rowEligibility);
+                        ?></td>
                         <td class="text-nowrap">
                             <button type="button" class="btn btn-sm btn-outline-primary js-view-employee"
                                 data-details="<?= e(json_encode($viewData, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)) ?>">View</button>

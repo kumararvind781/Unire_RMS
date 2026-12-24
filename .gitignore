@@ -39,3 +39,7 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 config/config.php
+users.php
+bitrix24_settings.php
+email_settings.php
+

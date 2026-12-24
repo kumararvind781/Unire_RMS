@@ -63,16 +63,71 @@ function manager_scope_sql(): string
         : '';
 }
 // Eligibility calculation rules
-function movement_eligibility(?string $doj, ?string $last): string
-{
-    if ($last && strtotime($last) > strtotime('-6 months')) {
-        return 'Low';
+// Maker: movement in the last 6 months = Low; otherwise calculate from
+// the latest of DOJ / movement date using the 12- and 18-month thresholds.
+// Checker in Training: always High. Other non-Maker roles: no eligibility.
+// The role/status arguments are optional for backward compatibility; callers
+// displaying Checker eligibility must pass the employee's role and status.
+function movement_eligibility(
+    ?string $doj,
+    ?string $last,
+    ?string $role = null,
+    ?string $status = null
+): string {
+    $normalizedRole = strtolower(trim((string) $role));
+    $normalizedStatus = strtolower(trim((string) $status));
+
+    if ($normalizedRole === 'checker' && $normalizedStatus === 'training') {
+        return 'High';
     }
+
+    if ($normalizedRole !== '' && $normalizedRole !== 'maker') {
+        return '';
+    }
+
     if (!$doj) {
         return 'Low';
     }
-    $months = (int) ((time() - strtotime($doj)) / (86400 * 30.4375));
-    return $months > 12 ? 'High' : ($months >= 6 ? 'Medium' : 'Low');
+
+    try {
+        $today = new DateTimeImmutable('today');
+        $startDate = new DateTimeImmutable($doj);
+
+        if ($last) {
+            $movementDate = new DateTimeImmutable($last);
+
+            // Any movement within the last 6 months keeps Maker eligibility Low.
+            if ($movementDate >= $today->modify('-6 months')) {
+                return 'Low';
+            }
+
+            // Use whichever is later: DOJ or latest movement date.
+            if ($movementDate > $startDate) {
+                $startDate = $movementDate;
+            }
+        }
+
+        // A future start date is treated as Low.
+        if ($startDate > $today) {
+            return 'Low';
+        }
+
+        $diff = $startDate->diff($today);
+        $months = ($diff->y * 12) + $diff->m;
+
+        if ($months < 12) {
+            return 'Low';
+        }
+
+        if ($months <= 18) {
+            return 'Medium';
+        }
+
+        return 'High';
+    } catch (Throwable $e) {
+        // Invalid/missing date values should not break the employee listing.
+        return 'Low';
+    }
 }
 
 
