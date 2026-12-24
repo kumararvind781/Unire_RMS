@@ -255,13 +255,15 @@ layout_header('Final Approval');
         <div class="table-responsive">
             <table class="table table-sm table-bordered align-middle">
                 <thead>
-                    <tr><th>Request</th><th>Employee</th><th>Target Manager</th><th>First-stage Decision / Remarks</th><th>Final Decision / Remarks</th></tr>
+                    <tr><th>Request</th><th>Employee</th><th>Request Manager</th><th>Current / Source Manager</th><th>Target Manager</th><th>First-stage Decision / Remarks</th><th>Final Decision / Remarks</th></tr>
                 </thead>
                 <tbody>
                 <?php foreach ($rows as $r): ?>
                     <tr>
                         <td><?= e($r['request_code']) ?></td>
                         <td><?= e(($r['emp_code'] ?? '') . ' - ' . ($r['employee_name'] ?? '')) ?></td>
+                        <td><?= e($r['requester'] ?? '—') ?></td>
+                        <td><?= e($r['current_manager'] ?? '—') ?></td>
                         <td><?= e($r['target_manager'] ?? '—') ?></td>
                         <td><?php if (!empty($r['training_decision'])): ?>
                                 Training Manager — <?= e(ucfirst($r['training_decision'])) ?>: <?= e($r['training_reason'] ?? '—') ?>
