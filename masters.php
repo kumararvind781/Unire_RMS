@@ -159,9 +159,46 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($duplicateTl->fetchColumn()) {
                 throw new RuntimeException('Another TL already has this name. TL names must be unique.');
             }
-            $pdo->prepare("UPDATE tl_master SET tl_name=?, manager_id=? WHERE id=?")
-                ->execute([$tlName, $managerId, $tlId]);
-            $msg = 'TL details and Reporting Manager updated successfully.';
+            // Reassign the complete TL structure in one transaction.
+            // Process links remain attached to this tl_id and therefore follow
+            // the TL automatically. Employee rows also store manager_id, so
+            // update them here to keep All Employees and team filters in sync.
+            $pdo->beginTransaction();
+            try {
+                $oldTlStmt = $pdo->prepare(
+                    "SELECT tl_name FROM tl_master WHERE id=? FOR UPDATE"
+                );
+                $oldTlStmt->execute([$tlId]);
+                $oldTlName = $oldTlStmt->fetchColumn();
+
+                if ($oldTlName === false) {
+                    throw new RuntimeException('Selected TL was not found.');
+                }
+
+                $pdo->prepare(
+                    "UPDATE tl_master SET tl_name=?, manager_id=? WHERE id=?"
+                )->execute([$tlName, $managerId, $tlId]);
+
+                $employeeUpdate = $pdo->prepare("
+                    UPDATE employees
+                    SET manager_id = ?,
+                        tl_name = ?
+                    WHERE LOWER(TRIM(COALESCE(tl_name,''))) = LOWER(TRIM(?))
+                ");
+                $employeeUpdate->execute([$managerId, $tlName, (string)$oldTlName]);
+                $movedEmployeeCount = $employeeUpdate->rowCount();
+
+                $pdo->commit();
+            } catch (Throwable $updateError) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                throw $updateError;
+            }
+
+            $msg = 'TL reporting Manager updated successfully. '
+                . $movedEmployeeCount . ' employee record(s) reassigned. '
+                . 'All processes linked to this TL remain assigned and now report under the new Manager.';
             $kind = 'success';
 
         } elseif ($action === 'toggle_tl_status') {

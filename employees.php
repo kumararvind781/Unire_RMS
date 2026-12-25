@@ -7,6 +7,18 @@ $role = strtolower(trim((string) ($user['role'] ?? '')));
 
 $userId = (int) ($user['id'] ?? 0);
 
+// Keep employee.manager_id synchronized with the reporting Manager configured
+// for the employee's TL in tl_master before Manager filters and listing queries.
+$pdo->exec("
+    UPDATE employees e
+    INNER JOIN tl_master t
+        ON LOWER(TRIM(COALESCE(e.tl_name,''))) = LOWER(TRIM(t.tl_name))
+    SET e.manager_id = t.manager_id,
+        e.tl_name = t.tl_name
+    WHERE t.manager_id IS NOT NULL
+      AND (e.manager_id <> t.manager_id OR e.manager_id IS NULL OR e.tl_name <> t.tl_name)
+");
+
 /**
  * Employee page eligibility delegates to the shared rule in functions.php.
  * Training Checkers are treated as High; Maker employees use DOJ/latest movement date.

@@ -189,6 +189,13 @@ foreach ($sidebarLinks as $index => $link) {
     }
 
     $href = $link['href'];
+
+    // HR must not see Process Management or Final Approval in the sidebar.
+    // Keep the menu item indexes stable for access_sidebar_items().
+    if (user_has_role('hr') && in_array($href, ['process_management.php', 'approvals.php'], true)) {
+        continue;
+    }
+
     $active = ($currentPage === $href) ? ' active' : '';
 
     echo '<a class="side-link' . $active . '" href="' . e($href) . '"' .
