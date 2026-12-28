@@ -926,6 +926,40 @@ if ($scheduleManagerId > 0) {
     }
 }
 
+// Resource Details Process filter follows the selected Manager / TL mapping.
+// With no Manager or TL selected, show only Processes mapped to at least one active Manager TL.
+$filterProcessOptions = [];
+foreach ($processes as $processOption) {
+    $pid = (int)$processOption['id'];
+    $isAvailable = false;
+
+    if ($filterTl !== '') {
+        $isAvailable = isset($selectedTlProcessIds[$pid]);
+    } elseif ($filterManager > 0) {
+        $isAvailable = isset($mappedProcessIdsByManager[$filterManager][$pid]);
+    } else {
+        foreach ($mappedProcessIdsByManager as $managerProcessMap) {
+            if (isset($managerProcessMap[$pid])) {
+                $isAvailable = true;
+                break;
+            }
+        }
+    }
+
+    if ($isAvailable) {
+        $filterProcessOptions[] = $processOption;
+    }
+}
+
+// Ignore a stale URL Process selection if it is not mapped to the selected Manager / TL.
+$allowedFilterProcessIds = array_map(
+    static fn(array $option): int => (int)$option['id'],
+    $filterProcessOptions
+);
+if ($filterProcess > 0 && !in_array($filterProcess, $allowedFilterProcessIds, true)) {
+    $filterProcess = 0;
+}
+
 $chartRows=[];
 foreach ($managers as $m) {
     $b=0; $nb=0;
@@ -1207,7 +1241,7 @@ layout_header('Process Management');
             <select name="tl_name" class="form-select form-select-sm pm-filter"><option value="">All TLs</option><?php foreach($tlOptions as $tl): ?><option value="<?= e($tl) ?>" <?= $filterTl===$tl?'selected':'' ?>><?= e($tl) ?></option><?php endforeach; ?></select>
             <select name="process_id" class="form-select form-select-sm pm-filter">
                 <option value="0">All Processes</option>
-                <?php foreach ($processes as $p): ?><option value="<?= (int)$p['id'] ?>" <?= $filterProcess===(int)$p['id']?'selected':'' ?>><?= e($p['process_name']) ?></option><?php endforeach; ?>
+                <?php foreach ($filterProcessOptions as $p): ?><option value="<?= (int)$p['id'] ?>" <?= $filterProcess===(int)$p['id']?'selected':'' ?>><?= e($p['process_name']) ?></option><?php endforeach; ?>
             </select>
             <button class="btn btn-sm btn-outline-primary">Filter</button>
             <a class="btn btn-sm btn-outline-secondary" href="process_management.php">Reset</a>
@@ -1226,7 +1260,9 @@ layout_header('Process Management');
                     }
                     $isMappedToManager = isset($mappedProcessIdsByManager[$mid][$pid]);
                     $isConfigured=array_key_exists($pid, $targetMap[$mid] ?? []);
-                    if ($filterManager > 0 && !$isMappedToManager) continue;
+                    // Never show a Manager / Process row unless the Process is
+                    // actually mapped to one of that Manager's active TLs.
+                    if (!$isMappedToManager) continue;
                     $approvedParts=$targetMap[$mid][$pid] ?? ['total'=>0,'maker'=>0,'checker'=>0,'tl'=>0,'mr'=>0];
                     $approved=$approvedParts['total'];
                     $actual=$actualMap[$mid][$pid] ?? ['billable'=>0,'maker'=>0,'checker'=>0,'tl'=>0,'non_billable'=>0,'management_resource'=>0];

@@ -133,13 +133,47 @@ $quickBlocks = $pdo->query("SELECT id,floor_id,block_code FROM floor_blocks WHER
 
 $filterManagers = $pdo->query("SELECT id,name FROM users WHERE role IN ('manager','training_manager') AND is_active=1 ORDER BY name")->fetchAll(PDO::FETCH_ASSOC);
 $filterEmployeeRoles = $pdo->query("SELECT DISTINCT employee_role FROM employees WHERE employee_role IS NOT NULL AND TRIM(employee_role)<>'' ORDER BY employee_role")->fetchAll(PDO::FETCH_COLUMN);
-$tlSql="SELECT DISTINCT tl_name FROM employees WHERE tl_name IS NOT NULL AND TRIM(tl_name)<>''"; $tlArgs=[];
-if($filterManager>0){$tlSql.=' AND manager_id=?';$tlArgs[]=$filterManager;}
-$tlSql.=' ORDER BY tl_name';$tlStmt=$pdo->prepare($tlSql);$tlStmt->execute($tlArgs);$filterTls=$tlStmt->fetchAll(PDO::FETCH_COLUMN);
-$prSql="SELECT DISTINCT process_name FROM employees WHERE process_name IS NOT NULL AND TRIM(process_name)<>''"; $prArgs=[];
-if($filterManager>0){$prSql.=' AND manager_id=?';$prArgs[]=$filterManager;}
-if($filterTl!==''){$prSql.=' AND tl_name=?';$prArgs[]=$filterTl;}
-$prSql.=' ORDER BY process_name';$prStmt=$pdo->prepare($prSql);$prStmt->execute($prArgs);$filterProcesses=$prStmt->fetchAll(PDO::FETCH_COLUMN);
+
+// TL and Process filters must come from the master mapping, not from employees.
+// This ensures newly created TLs / newly mapped Processes appear immediately,
+// even before the first employee is assigned to them.
+$tlSql = "
+    SELECT DISTINCT t.tl_name
+    FROM tl_master t
+    WHERE t.is_active=1
+      AND t.tl_name IS NOT NULL AND TRIM(t.tl_name)<>''
+";
+$tlArgs = [];
+if ($filterManager > 0) {
+    $tlSql .= " AND t.manager_id=?";
+    $tlArgs[] = $filterManager;
+}
+$tlSql .= " ORDER BY t.tl_name";
+$tlStmt = $pdo->prepare($tlSql);
+$tlStmt->execute($tlArgs);
+$filterTls = $tlStmt->fetchAll(PDO::FETCH_COLUMN);
+
+$prSql = "
+    SELECT DISTINCT p.process_name
+    FROM process_master p
+    INNER JOIN tl_process_mapping m ON m.process_id=p.id
+    INNER JOIN tl_master t ON t.id=m.tl_id
+    WHERE p.is_active=1 AND t.is_active=1
+      AND t.manager_id IS NOT NULL
+";
+$prArgs = [];
+if ($filterManager > 0) {
+    $prSql .= " AND t.manager_id=?";
+    $prArgs[] = $filterManager;
+}
+if ($filterTl !== '') {
+    $prSql .= " AND LOWER(TRIM(t.tl_name))=LOWER(TRIM(?))";
+    $prArgs[] = $filterTl;
+}
+$prSql .= " ORDER BY p.process_name";
+$prStmt = $pdo->prepare($prSql);
+$prStmt->execute($prArgs);
+$filterProcesses = $prStmt->fetchAll(PDO::FETCH_COLUMN);
 
 $canMove = user_has_any_role(['manager', 'training_manager', 'admin', 'super_admin', 'approver', 'hr']);
 $canEditAny = user_has_any_role(['admin', 'super_admin', 'hr']);
