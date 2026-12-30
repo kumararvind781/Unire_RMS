@@ -41,12 +41,7 @@ $args = [];
 // Keep the full employee directory visible, including Bench, Training,
 // Notice Period and historical statuses. Only Working employees participate
 // in eligibility calculations and eligibility counts.
-// Managers retain their normal team scope.
-if (user_is_manager_only()) {
-    $sql .= " AND e.manager_id=?";
-    $args[] = $userId;
-}
-// Managers and Training Managers may view employees across all teams.
+// Managers and Training Managers can view employees across all teams.
 // Editing remains restricted below to the employee's own team.
 $filterManager = (int)($_GET['manager_id'] ?? 0);
 $filterTl = trim((string)($_GET['tl_name'] ?? ''));

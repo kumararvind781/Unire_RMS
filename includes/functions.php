@@ -699,8 +699,9 @@ function app_bitrix_notify(PDO $pdo, string $event, string $subject, string $bod
                 }
             }
 
-            // Group chat receives a Messenger message only (notifications are personal).
-            if ($chatId > 0) {
+            // Only final approval/rejection decisions are posted to the configured group chat.
+            // Individual Bitrix messages and notifications above remain unchanged for all events.
+            if ($chatId > 0 && $event === 'final_decision') {
                 $method = 'im.message.add';
                 $params = ['DIALOG_ID' => 'chat' . $chatId, 'MESSAGE' => $message];
                 $ch = curl_init($hook . $method . '.json');
@@ -723,9 +724,18 @@ function app_bitrix_notify(PDO $pdo, string $event, string $subject, string $bod
                 if ($curlError !== '') {
                     $failures[] = $method . ' group chat ' . $chatId . ': cURL ' . $curlError;
                 } elseif ($httpCode < 200 || $httpCode >= 300) {
-                    $failures[] = $method . ' group chat ' . $chatId . ': HTTP ' . $httpCode;
+                    // Keep the provider response so HTTP errors (for example 400)
+                    // can be diagnosed without changing notification delivery logic.
+                    $responseDetail = is_string($raw) ? trim($raw) : '';
+                    if ($responseDetail === '') {
+                        $responseDetail = 'Empty response body';
+                    }
+                    $failures[] = $method . ' group chat ' . $chatId . ': HTTP ' . $httpCode
+                        . ' | Bitrix response: ' . substr($responseDetail, 0, 1500);
                 } elseif (!is_array($decoded)) {
-                    $failures[] = $method . ' group chat ' . $chatId . ': invalid JSON response';
+                    $responseDetail = is_string($raw) ? trim($raw) : '';
+                    $failures[] = $method . ' group chat ' . $chatId . ': invalid JSON response'
+                        . ($responseDetail !== '' ? ' | Bitrix response: ' . substr($responseDetail, 0, 1500) : '');
                 } elseif (!empty($decoded['error'])) {
                     $failures[] = $method . ' group chat ' . $chatId . ': '
                         . (string)($decoded['error_description'] ?? $decoded['error']);

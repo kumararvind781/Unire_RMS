@@ -186,7 +186,7 @@ $csrfMarkup = function_exists('csrf_field') ? csrf_field() : '';
 
 <div class="modal fade" id="hrProcessChangeModal" tabindex="-1"
      aria-labelledby="hrProcessChangeModalLabel" aria-hidden="true"
-     data-bs-backdrop="static" data-bs-keyboard="false">
+     data-bs-backdrop="true" data-bs-keyboard="true">
     <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
         <div class="modal-content">
             <div class="modal-header">
@@ -273,7 +273,12 @@ $csrfMarkup = function_exists('csrf_field') ? csrf_field() : '';
             </div>
             <div class="modal-footer">
                 <small class="text-muted me-auto">Close for now hides this popup only. Each HR user must acknowledge separately.</small>
-                <button type="button" class="btn btn-outline-secondary" id="hrProcessChangeCloseBtn">Close for now</button>
+                <button type="button"
+                        class="btn btn-outline-secondary"
+                        id="hrProcessChangeCloseBtn"
+                        >
+                    Close for now
+                </button>
             </div>
         </div>
     </div>
@@ -288,39 +293,78 @@ $csrfMarkup = function_exists('csrf_field') ? csrf_field() : '';
     const modalElement = document.getElementById('hrProcessChangeModal');
     if (!modalElement) return;
 
+    // Closing is a temporary, per-HR-user choice. It does NOT acknowledge any
+    // notification and remains closed after refresh/navigation in this tab.
+    const closeForNowKey = 'hrProcessChangePopupClosed_<?= (int)$hrNotificationUserId ?>';
+
+    function cleanupModalState() {
+        document.body.classList.remove('modal-open');
+        document.body.style.removeProperty('overflow');
+        document.body.style.removeProperty('padding-right');
+        document.querySelectorAll('.modal-backdrop').forEach(function (backdrop) {
+            backdrop.remove();
+        });
+    }
+
+    function closeModal() {
+        // Force-hide the popup directly. This avoids Bootstrap version conflicts
+        // or a static-backdrop instance preventing the HR user from closing it.
+        modalElement.classList.remove('show');
+        modalElement.style.setProperty('display', 'none', 'important');
+        modalElement.setAttribute('aria-hidden', 'true');
+        modalElement.removeAttribute('aria-modal');
+        modalElement.removeAttribute('role');
+
+        document.body.classList.remove('modal-open');
+        document.body.style.removeProperty('overflow');
+        document.body.style.removeProperty('padding-right');
+
+        document.querySelectorAll('.modal-backdrop').forEach(function (backdrop) {
+            backdrop.remove();
+        });
+    }
+
     function showModal() {
         if (window.bootstrap && window.bootstrap.Modal) {
             window.bootstrap.Modal.getOrCreateInstance(modalElement).show();
         } else {
-            // Fallback if Bootstrap's modal JavaScript is not loaded.
             modalElement.classList.add('show');
             modalElement.style.display = 'block';
             modalElement.removeAttribute('aria-hidden');
+            modalElement.setAttribute('aria-modal', 'true');
             document.body.classList.add('modal-open');
         }
     }
 
-    function closeModal() {
-        if (window.bootstrap && window.bootstrap.Modal) {
-            window.bootstrap.Modal.getOrCreateInstance(modalElement).hide();
-        } else {
-            // Manually clean up the modal when Bootstrap JS is unavailable.
-            modalElement.classList.remove('show');
-            modalElement.style.display = 'none';
-            modalElement.setAttribute('aria-hidden', 'true');
-            document.body.classList.remove('modal-open');
-            document.querySelectorAll('.modal-backdrop').forEach(function (backdrop) {
-                backdrop.remove();
-            });
-        }
+    // Do not force the same HR user to reopen the popup after clicking
+    // "Close for now". Acknowledge remains a separate, explicit action.
+    let isClosedForNow = false;
+    try {
+        isClosedForNow = window.sessionStorage.getItem(closeForNowKey) === '1';
+    } catch (error) {
+        isClosedForNow = false;
     }
 
-    showModal();
+    if (!isClosedForNow) {
+        showModal();
+    }
 
     const closeButton = document.getElementById('hrProcessChangeCloseBtn');
     if (closeButton) {
-        closeButton.addEventListener('click', closeModal);
+        closeButton.addEventListener('click', function (event) {
+            event.preventDefault();
+            event.stopPropagation();
+            try {
+                window.sessionStorage.setItem(closeForNowKey, '1');
+            } catch (error) {
+                // The current page will still close even if storage is blocked.
+            }
+            closeModal();
+        });
     }
+
+    // Also clean up the backdrop/scroll lock after Bootstrap finishes hiding.
+    modalElement.addEventListener('hidden.bs.modal', cleanupModalState);
 
     modalElement.addEventListener('click', async function (event) {
         const button = event.target.closest('.hr-process-acknowledge');

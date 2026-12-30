@@ -3,7 +3,7 @@ declare(strict_types=1);
 require __DIR__ . '/includes/bootstrap.php';
 roles(['manager', 'training_manager', 'admin', 'super_admin', 'approver', 'hr']);
 
-// Store the mandatory explanation for the dedicated Other – Move to Training reason.
+// Store the mandatory explanation for Move to Training.
 $remarkColumnCheck = $pdo->prepare("
     SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
     WHERE TABLE_SCHEMA = DATABASE()
@@ -146,13 +146,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf();
     try {
         $reason = trim((string) ($_POST['movement_reason'] ?? ''));
-        if (!in_array($reason, ['Replacement', 'Bench', 'Downsize', 'Suspension', 'Other – Move to Training', 'Move to Training'], true))
+        if (!in_array($reason, ['Replacement', 'Bench', 'Downsize', 'Suspension', 'Move to Training'], true))
             throw new RuntimeException('Select a valid movement reason.');
         $movementRemark = trim((string) ($_POST['movement_remark'] ?? ''));
-        if (in_array($reason, ['Other – Move to Training', 'Move to Training'], true) && $movementRemark === '') {
+        if (in_array($reason, ['Move to Training'], true) && $movementRemark === '') {
             throw new RuntimeException('Please enter a remark for ' . $reason . '.');
         }
-        $movementRemark = in_array($reason, ['Other – Move to Training', 'Move to Training'], true) ? $movementRemark : null;
+        $movementRemark = in_array($reason, ['Move to Training'], true) ? $movementRemark : null;
         $moveDate = trim((string) ($_POST['movement_date'] ?? ''));
         if (!$moveDate || !preg_match('/^\d{4}-\d{2}-\d{2}$/', $moveDate))
             throw new RuntimeException('Select a valid movement date.');
@@ -174,7 +174,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             throw new RuntimeException('Select a valid requesting Manager / Training Manager.');
 
         // For Manager logins, Downsize / Suspension is restricted server-side to their own team.
-        $isDownsizeSuspension = in_array($reason, ['Downsize', 'Suspension', 'Other – Move to Training', 'Move to Training'], true);
+        $isDownsizeSuspension = in_array($reason, ['Downsize', 'Suspension', 'Move to Training'], true);
         $sourceManagerId = (($isManager || $isTrainingManager) && $isDownsizeSuspension)
             ? $uid
             : (int) ($_POST['source_manager_id'] ?? 0);
@@ -617,13 +617,12 @@ layout_header('Employee Movement');
                 <option>Bench</option>
                 <option>Downsize</option>
                 <option>Suspension</option>
-                <option>Other – Move to Training</option>
                 <option>Move to Training</option>
             </select></div>
         <div class="col-md-8" id="movementRemarkWrap" style="display:none">
             <label class="form-label" for="movementRemark">Remark <span class="text-danger">*</span></label>
             <textarea class="form-control" name="movement_remark" id="movementRemark" rows="2" maxlength="2000" placeholder="Enter reason for moving this employee to Training"></textarea>
-            <small class="text-muted">Mandatory for Move to Training and Other – Move to Training.</small>
+            <small class="text-muted">Mandatory for Move to Training.</small>
         </div>
         <div class="col-md-4" id="requestManagerWrap"><label class="form-label">Requesting Manager</label>
             <select class="form-select" name="request_manager_id" id="requestManager" <?= ($isManager || $isTrainingManager) ? 'disabled' : '' ?> required>
@@ -858,7 +857,7 @@ layout_header('Employee Movement');
         const reason = $('reason'), manager = $('requestManager'), sourceManager = $('sourceManager'), targetManager = $('targetManager'), sourceTl = $('sourceTl'), sourceProcess = $('sourceProcess'), resourceRole = $('resourceRole'), employee = $('employee');
         const setOptions = (el, items, placeholder, labelKey = 'tl_name', valueKey = 'id') => { el.innerHTML = ''; let first = new Option(placeholder, ''); el.add(first); items.forEach(x => el.add(new Option(x[labelKey], x[valueKey]))); };
         const selectedSourceRole = () => sourceManager.selectedOptions[0]?.dataset.role || '';
-        const isMoveToTraining = () => ['Downsize', 'Suspension', 'Other – Move to Training', 'Move to Training'].includes(reason.value);
+        const isMoveToTraining = () => ['Downsize', 'Suspension', 'Move to Training'].includes(reason.value);
         const isReplacementBench = () => ['Replacement', 'Bench'].includes(reason.value);
         function fillSource() {
             const mid = Number(sourceManager.value), role = selectedSourceRole();
@@ -913,7 +912,7 @@ layout_header('Employee Movement');
         }
         function updateUI() {
             const r = reason.value, down = isMoveToTraining(), rb = isReplacementBench();
-            const isOtherTraining = ['Other – Move to Training', 'Move to Training'].includes(r);
+            const isOtherTraining = ['Move to Training'].includes(r);
             $('movementRemarkWrap').style.display = isOtherTraining ? 'block' : 'none';
             $('movementRemark').required = isOtherTraining;
             if (!isOtherTraining) $('movementRemark').value = '';
