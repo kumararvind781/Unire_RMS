@@ -41,6 +41,13 @@ $sidebarLinks = [
     ['href' => 'access_management.php', 'label' => 'Access Management', 'icon' => '🔐']
 ];
 
+// Optional local-only Super Admin utility. The ignored include is absent on live deployments.
+$localHealthNav = __DIR__ . '/local_health_nav.php';
+if (in_array('super_admin', $sidebarRoles, true) && is_file($localHealthNav)) {
+    $healthLink = require $localHealthNav;
+    if (is_array($healthLink)) $sidebarLinks[] = $healthLink;
+}
+
 // Count only requests currently awaiting a decision from the logged-in user.
 $pendingRequestCount = 0;
 $finalApprovalCount = 0;

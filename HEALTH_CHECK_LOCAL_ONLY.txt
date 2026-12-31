@@ -1,0 +1,8 @@
+UNIRE RMS – Local-only System Health Check
+
+Open health_check.php while signed in as Super Admin.
+The System Health Check sidebar link is shown only when includes/local_health_nav.php exists.
+Both includes/local_health_nav.php and health_check.php are listed in .gitignore and must remain local-only.
+
+The sidebar contains a small optional include hook. On live servers the ignored include file is absent, so the link is not displayed. Do not add the local-only files to Git.
+The checks are read-only: they inspect PHP extensions, database tables/columns, selected status consistency, and writable folders. They do not modify employee data or send email/Bitrix notifications.

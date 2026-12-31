@@ -315,7 +315,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $newProcessCode = $dest['process_code'];
             // For All, preserve the selected employee's actual Maker / Checker role.
             $newRole = $employee['employee_role'] ?? $resourceRole;
-            $newStatus = $reason === 'Bench' ? 'Bench' : ($employee['status'] ?? 'New Joining');
+            $newStatus = $reason === 'Bench' ? 'Bench' : (($sourceRole === 'training_manager') ? 'Working' : ($employee['status'] ?? 'New Joining'));
 
             if (in_array($reason, ['Replacement', 'Bench'], true)) {
                 $newShift = trim((string) ($_POST['shift_time'] ?? ''));

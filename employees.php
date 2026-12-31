@@ -33,14 +33,13 @@ function employee_page_movement_eligibility(
 }
 
 $effectiveBillingSql = app_effective_billing_type_sql('e', 'u');
-$sql = "SELECT e.*,u.name AS manager_name,{$effectiveBillingSql} AS effective_billing_type FROM employees e LEFT JOIN users u ON u.id=e.manager_id WHERE 1=1";
+$sql = "SELECT e.*,u.name AS manager_name,{$effectiveBillingSql} AS effective_billing_type FROM employees e LEFT JOIN users u ON u.id=e.manager_id WHERE LOWER(TRIM(COALESCE(e.status, ''))) <> 'resigned'";
 // All Employees directory: do not restrict records by employee_role.
 // Changing an employee's role must not hide the employee from this page.
 
 $args = [];
-// Keep the full employee directory visible, including Bench, Training,
-// Notice Period and historical statuses. Only Working employees participate
-// in eligibility calculations and eligibility counts.
+// Employee directory excludes Resigned records. Working, Training, Bench and
+// Notice Period employees remain visible. HR keeps exit history on its own page.
 // Managers and Training Managers can view employees across all teams.
 // Editing remains restricted below to the employee's own team.
 $filterManager = (int)($_GET['manager_id'] ?? 0);

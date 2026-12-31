@@ -297,86 +297,34 @@ foreach ($managers as $m) {
 
 $allMismatches=array_merge($managerMismatches,$processMismatches);
 
-/* Process resource activity shown separately on the Dashboard.
-   The table is created by Process Management; check for it so the Dashboard
-   continues to work on installations where Process Management has not run yet. */
-$processResourceActivityRows = [];
-$processResourceActivityCount = 0;
-$auditTableCheck = $pdo->query("
-    SELECT COUNT(*)
-    FROM INFORMATION_SCHEMA.TABLES
-    WHERE TABLE_SCHEMA = DATABASE()
-      AND TABLE_NAME = 'manager_process_audit_trail'
-");
-$hasProcessAuditTable = (int)$auditTableCheck->fetchColumn() > 0;
-
-if ($hasProcessAuditTable) {
-    $auditWhere = "a.event_type IN (
-        'resource_allocation_edited',
-        'resource_schedule_created',
-        'resource_schedule_cancelled',
-        'schedule_applied',
-        'temporary_allocation_expired'
-    )";
-    $auditParams = [];
-
-    // Managers only see resource changes belonging to their own Manager account.
+/* Future scheduled process resource changes for the Dashboard.
+   Show only pending schedules whose effective date is strictly after today.
+   Once the effective date arrives, the plan is no longer an upcoming item;
+   its application and audit trail remain managed by Process Management. */
+$dashboardResourceSchedules = [];
+$scheduleTableCheck = $pdo->query("\n    SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES\n    WHERE TABLE_SCHEMA = DATABASE()\n      AND TABLE_NAME = 'manager_process_resource_schedules'\n");
+$hasResourceScheduleTable = (int)$scheduleTableCheck->fetchColumn() > 0;
+if ($hasResourceScheduleTable) {
+    $scheduleWhere = "s.status = 'pending'\n        AND s.effective_from > CURDATE()";
+    $scheduleParams = [];
     if (user_is_manager_scoped()) {
-        $auditWhere .= " AND a.manager_id = ?";
-        $auditParams[] = (int)$user['id'];
+        $scheduleWhere .= " AND s.manager_id = ?";
+        $scheduleParams[] = (int)$user['id'];
     }
-
-    $auditCountStmt = $pdo->prepare("
-        SELECT COUNT(*)
-        FROM manager_process_audit_trail a
-        WHERE {$auditWhere}
-    ");
-    $auditCountStmt->execute($auditParams);
-    $processResourceActivityCount = (int)$auditCountStmt->fetchColumn();
-
-    $auditRowsStmt = $pdo->prepare("
-        SELECT a.*, actor.name AS performed_by_name,
-               manager_user.name AS manager_name,
-               p.process_name, p.process_code
-        FROM manager_process_audit_trail a
-        LEFT JOIN users actor ON actor.id = a.performed_by
-        LEFT JOIN users manager_user ON manager_user.id = a.manager_id
-        LEFT JOIN process_master p ON p.id = a.process_id
-        WHERE {$auditWhere}
-        ORDER BY a.created_at DESC, a.id DESC
-        LIMIT 250
-    ");
-    $auditRowsStmt->execute($auditParams);
-    $processResourceActivityRows = $auditRowsStmt->fetchAll(PDO::FETCH_ASSOC);
+    $scheduleStmt = $pdo->prepare("\n        SELECT s.id, s.previous_counts_json, s.planned_counts_json,\n               s.effective_from, s.effective_until, s.status, s.remarks,\n               u.name AS manager_name, p.process_name, p.process_code\n        FROM manager_process_resource_schedules s\n        LEFT JOIN users u ON u.id = s.manager_id\n        LEFT JOIN process_master p ON p.id = s.process_id\n        WHERE {$scheduleWhere}\n        ORDER BY s.effective_from ASC, u.name, p.process_name\n    ");
+    $scheduleStmt->execute($scheduleParams);
+    $dashboardResourceSchedules = $scheduleStmt->fetchAll(PDO::FETCH_ASSOC);
 }
-
-/* Build a readable per-role delta such as "Maker +2, Checker -1". */
-$formatResourceChange = static function ($beforeJson, $afterJson): string {
-    $before = is_array($beforeJson) ? $beforeJson : json_decode((string)$beforeJson, true);
-    $after = is_array($afterJson) ? $afterJson : json_decode((string)$afterJson, true);
-    if (!is_array($before)) $before = [];
-    if (!is_array($after)) $after = [];
-
-    $labels = [
-        'maker' => 'Maker',
-        'checker' => 'Checker / Executive',
-        'tl' => 'TL',
-        'mr' => 'MR'
-    ];
-    $changes = [];
+$dashboardResourceDeltas = static function (array $before, array $after): array {
+    $labels = ['maker'=>'Maker', 'checker'=>'Checker / Executive', 'tl'=>'TL', 'mr'=>'MR'];
+    $items = [];
     foreach ($labels as $key => $label) {
-        $old = (int)($before[$key] ?? 0);
-        $new = (int)($after[$key] ?? 0);
-        $delta = $new - $old;
-        if ($delta !== 0) {
-            $changes[] = $label . ' ' . ($delta > 0 ? '+' : '') . $delta;
-        }
+        $delta = (int)($after[$key] ?? 0) - (int)($before[$key] ?? 0);
+        if ($delta !== 0) $items[] = ['label'=>$label, 'delta'=>$delta];
     }
-
-    // Bench percentage events are not part of this Dashboard resource activity list,
-    // but retain a safe fallback for any future audit event with non-role data.
-    return $changes ? implode(' | ', $changes) : 'No count difference';
+    return $items;
 };
+
 $maxManager = 1;
 foreach ($managers as $m) $maxManager = max($maxManager, (int)$m['billable'] + (int)$m['non_billable']);
 $maxProcess = 1;
@@ -446,89 +394,55 @@ require __DIR__ . '/includes/hr_process_change_notification.php';
     </details>
 </div>
 
-<div class="content-card mb-4 border">
-    <details>
-        <summary class="d-flex justify-content-between align-items-center" style="cursor:pointer;list-style:none;">
-            <span>
-                <strong class="h5 mb-0">Process Resource Change History</strong>
-                <small class="text-muted d-block">Review Maker, Checker, TL and MR additions, reductions, removals and scheduled changes.</small>
-            </span>
-            <span class="badge bg-primary"><?= number_format($processResourceActivityCount) ?> Changes</span>
-        </summary>
-        <div class="mt-3">
-            <?php if (!$hasProcessAuditTable): ?>
-                <div class="alert alert-light mb-0">
-                    Resource change history will appear here after the updated Process Management page has been opened once.
-                </div>
-            <?php elseif (!$processResourceActivityRows): ?>
-                <div class="alert alert-light mb-0">No Process resource changes have been recorded yet.</div>
-            <?php else: ?>
-                <div class="table-responsive">
-                    <table class="table table-sm table-hover align-middle mb-0">
-                        <thead>
-                            <tr>
-                                <th>Date / Time</th>
-                                <th>Updated By</th>
-                                <th>Manager</th>
-                                <th>Process</th>
-                                <th>Activity</th>
-                                <th>Previous (M / C / TL / MR)</th>
-                                <th>New (M / C / TL / MR)</th>
-                                <th>Change</th>
-                                <th>Remarks</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                        <?php foreach ($processResourceActivityRows as $activity):
-                            $before = json_decode((string)($activity['before_data_json'] ?? ''), true);
-                            $after = json_decode((string)($activity['after_data_json'] ?? ''), true);
-                            if (!is_array($before)) $before = [];
-                            if (!is_array($after)) $after = [];
-                            $formatCounts = static function(array $values): string {
-                                return (int)($values['maker'] ?? 0) . ' / ' .
-                                    (int)($values['checker'] ?? 0) . ' / ' .
-                                    (int)($values['tl'] ?? 0) . ' / ' .
-                                    (int)($values['mr'] ?? 0);
-                            };
-                            $deltaText = $formatResourceChange($before, $after);
-                            $isReduction = (bool)preg_match('/-\d+/', $deltaText);
-                            $isAddition = (bool)preg_match('/\+\d+/', $deltaText);
-                        ?>
-                            <tr>
-                                <td class="text-nowrap"><?= e($activity['created_at']) ?></td>
-                                <td><?= e($activity['performed_by_name'] ?? 'System') ?></td>
-                                <td><?= e($activity['manager_name'] ?? '—') ?></td>
-                                <td>
-                                    <?= e($activity['process_name'] ?? '—') ?>
-                                    <?php if (!empty($activity['process_code'])): ?>
-                                        <br><small class="text-muted"><?= e($activity['process_code']) ?></small>
-                                    <?php endif; ?>
-                                </td>
-                                <td>
-                                    <strong><?= e($activity['event_title']) ?></strong>
-                                    <br><small class="text-muted"><?= e(ucwords(str_replace('_', ' ', (string)$activity['event_type']))) ?></small>
-                                </td>
-                                <td class="text-nowrap"><?= $before ? e($formatCounts($before)) : '—' ?></td>
-                                <td class="text-nowrap"><?= $after ? e($formatCounts($after)) : '—' ?></td>
-                                <td>
-                                    <span class="badge <?= $isReduction ? 'bg-warning text-dark' : ($isAddition ? 'bg-success' : 'bg-secondary') ?>">
-                                        <?= e($deltaText) ?>
-                                    </span>
-                                </td>
-                                <td><?= e($activity['details'] ?? '') ?></td>
-                            </tr>
-                        <?php endforeach; ?>
-                        </tbody>
-                    </table>
-                </div>
-                <?php if ($processResourceActivityCount > count($processResourceActivityRows)): ?>
-                    <small class="text-muted d-block mt-2">
-                        Showing the latest <?= count($processResourceActivityRows) ?> of <?= number_format($processResourceActivityCount) ?> recorded changes.
-                    </small>
-                <?php endif; ?>
-            <?php endif; ?>
+<div class="content-card mb-4">
+    <div class="d-flex justify-content-between align-items-center mb-3">
+        <div>
+            <h5 class="mb-0">Upcoming / Current Process Resource Changes</h5>
+            <small class="text-muted">See which Manager / Process resource counts will increase or decrease, and whether the change is temporary or permanent.</small>
         </div>
-    </details>
+        <span class="badge bg-primary"><?= number_format(count($dashboardResourceSchedules)) ?> Changes</span>
+    </div>
+    <?php if (!$hasResourceScheduleTable): ?>
+        <div class="alert alert-light mb-0">No resource schedule is available yet. Open Process Management once to initialize scheduling.</div>
+    <?php elseif (!$dashboardResourceSchedules): ?>
+        <div class="alert alert-light mb-0">No upcoming or active process resource changes.</div>
+    <?php else: ?>
+        <div class="table-responsive">
+            <table class="table table-sm table-hover align-middle mb-0">
+                <thead><tr>
+                    <th>Manager</th><th>Process</th><th>Change</th><th>Type</th>
+                    <th>New Counts (M / C / TL / MR)</th><th>Effective From</th><th>Effective Until</th><th>Status</th>
+                </tr></thead>
+                <tbody>
+                <?php foreach ($dashboardResourceSchedules as $schedule):
+                    $beforeCounts = json_decode((string)($schedule['previous_counts_json'] ?? ''), true);
+                    $afterCounts = json_decode((string)($schedule['planned_counts_json'] ?? ''), true);
+                    if (!is_array($beforeCounts)) $beforeCounts = [];
+                    if (!is_array($afterCounts)) $afterCounts = [];
+                    $deltas = $dashboardResourceDeltas($beforeCounts, $afterCounts);
+                    $isTemporary = !empty($schedule['effective_until']);
+                    $isUpcoming = (string)$schedule['status'] === 'pending';
+                ?>
+                    <tr>
+                        <td><?= e($schedule['manager_name'] ?? '—') ?></td>
+                        <td><?= e($schedule['process_name'] ?? '—') ?><?php if (!empty($schedule['process_code'])): ?><br><small class="text-muted"><?= e($schedule['process_code']) ?></small><?php endif; ?></td>
+                        <td>
+                            <?php if (!$deltas): ?><span class="text-muted">No count change</span>
+                            <?php else: foreach ($deltas as $delta): ?>
+                                <span class="badge <?= $delta['delta'] > 0 ? 'bg-success' : 'bg-warning text-dark' ?> me-1 mb-1"><?= e($delta['label']) ?> <?= $delta['delta'] > 0 ? '+' : '' ?><?= (int)$delta['delta'] ?></span>
+                            <?php endforeach; endif; ?>
+                        </td>
+                        <td><span class="badge <?= $isTemporary ? 'bg-info text-dark' : 'bg-secondary' ?>"><?= $isTemporary ? 'Temporary' : 'Permanent' ?></span></td>
+                        <td class="text-nowrap"><?= (int)($afterCounts['maker'] ?? 0) ?> / <?= (int)($afterCounts['checker'] ?? 0) ?> / <?= (int)($afterCounts['tl'] ?? 0) ?> / <?= (int)($afterCounts['mr'] ?? 0) ?></td>
+                        <td class="text-nowrap"><?= e($schedule['effective_from']) ?></td>
+                        <td class="text-nowrap"><?= $isTemporary ? e($schedule['effective_until']) : '—' ?></td>
+                        <td><span class="badge <?= $isUpcoming ? 'bg-primary' : 'bg-success' ?>"><?= $isUpcoming ? 'Upcoming' : 'Active' ?></span></td>
+                    </tr>
+                <?php endforeach; ?>
+                </tbody>
+            </table>
+        </div>
+    <?php endif; ?>
 </div>
 
 <div class="content-card mb-4">

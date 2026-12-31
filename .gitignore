@@ -46,3 +46,7 @@ email_settings.php
 error_log
 reset_admin.php
 
+
+# Local-only Super Admin system health check (do not deploy)
+/health_check.php
+/includes/local_health_nav.php

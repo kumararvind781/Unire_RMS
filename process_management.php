@@ -252,7 +252,7 @@ try {
                     $managerId, $processId, (int)$schedule['id'],
                     $planned, $before, null
                 );
-                $status = 'completed';
+                $status = 'inactive';
                 $completedAt = date('Y-m-d H:i:s');
             } else {
                 $status = 'active';
@@ -314,7 +314,7 @@ try {
             );
             $updateSchedule = $pdo->prepare("
                 UPDATE manager_process_resource_schedules
-                SET status='completed', completed_at=NOW()
+                SET status='inactive', completed_at=NOW()
                 WHERE id=? AND status='active'
             ");
             $updateSchedule->execute([(int)$schedule['id']]);
@@ -528,8 +528,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $managerId = (int)($_POST['schedule_manager_id'] ?? 0);
             $processId = (int)($_POST['schedule_process_id'] ?? 0);
             $from = trim((string)($_POST['effective_from'] ?? ''));
+            $changeType = strtolower(trim((string)($_POST['change_type'] ?? '')));
             $until = trim((string)($_POST['effective_until'] ?? ''));
             $remarks = trim((string)($_POST['schedule_remarks'] ?? ''));
+
+            if (!in_array($changeType, ['permanent', 'temporary'], true)) {
+                throw new RuntimeException('Please select whether this resource change is Permanent or Temporary.');
+            }
+            if ($changeType === 'permanent') {
+                $until = '';
+            } elseif ($until === '') {
+                throw new RuntimeException('Please select an end date for a Temporary change.');
+            }
             $counts = [];
             foreach (['maker','checker','tl','mr'] as $part) {
                 $value = (string)($_POST['schedule_counts'][$part] ?? '0');
@@ -1030,7 +1040,7 @@ layout_header('Process Management');
                 <form method="get" action="process_management.php" class="row g-2 mb-3 align-items-end">
                     <div class="col-md-4">
                         <label class="form-label">Manager</label>
-                        <select name="schedule_manager_id" class="form-select" required onchange="this.form.submit()">
+                        <select name="schedule_manager_id" class="form-select js-schedule-selector" required>
                             <option value="">Select Manager</option>
                             <?php foreach ($managers as $m): ?>
                                 <option value="<?= (int)$m['id'] ?>" <?= $scheduleManagerId === (int)$m['id'] ? 'selected' : '' ?>><?= e($m['name']) ?></option>
@@ -1039,7 +1049,7 @@ layout_header('Process Management');
                     </div>
                     <div class="col-md-4">
                         <label class="form-label">Process</label>
-                        <select name="schedule_process_id" class="form-select" <?= $scheduleManagerId > 0 ? 'required' : 'disabled' ?> onchange="this.form.submit()">
+                        <select name="schedule_process_id" class="form-select js-schedule-selector" <?= $scheduleManagerId > 0 ? 'required' : 'disabled' ?>>
                             <option value="">Select Process</option>
                             <?php foreach ($scheduleProcessOptions as $p):
                                 $current = $pmCurrentCounts($pdo, $scheduleManagerId, (int)$p['id']);
@@ -1094,14 +1104,25 @@ layout_header('Process Management');
                             </div>
                         <?php endforeach; ?>
                         <div class="col-md-3">
-                            <label class="form-label">Change Effective From</label>
+                            <label class="form-label d-block">Change Type</label>
+                            <div class="form-check form-check-inline">
+                                <input class="form-check-input" type="radio" name="change_type" id="pmChangePermanent" value="permanent" checked>
+                                <label class="form-check-label" for="pmChangePermanent">Permanent</label>
+                            </div>
+                            <div class="form-check form-check-inline">
+                                <input class="form-check-input" type="radio" name="change_type" id="pmChangeTemporary" value="temporary">
+                                <label class="form-check-label" for="pmChangeTemporary">Temporary</label>
+                            </div>
+                        </div>
+                        <div class="col-md-3">
+                            <label class="form-label">Effective From</label>
                             <input type="date" name="effective_from" class="form-control"
                                    min="<?= date('Y-m-d') ?>" value="<?= date('Y-m-d') ?>" required>
                         </div>
-                        <div class="col-md-3">
-                            <label class="form-label">Change Until (leave blank for permanent)</label>
-                            <input type="date" name="effective_until" class="form-control"
-                                   min="<?= date('Y-m-d') ?>">
+                        <div class="col-md-3" id="pmTemporaryEndDateWrap" hidden>
+                            <label class="form-label">Effective Until</label>
+                            <input type="date" name="effective_until" id="pmEffectiveUntil" class="form-control"
+                                   min="<?= date('Y-m-d') ?>" disabled>
                         </div>
                         <div class="col-md-6">
                             <label class="form-label">Client instruction / remarks</label>
@@ -1129,7 +1150,7 @@ layout_header('Process Management');
                 <h6 class="fw-bold">Upcoming / Current Client Changes</h6>
                 <div class="table-responsive">
                     <table class="table table-sm table-striped align-middle">
-                        <thead><tr><th>Manager</th><th>Process</th><th>New Counts (M / C / TL / MR)</th><th>Effective From</th><th>Change Until</th><th>Status</th><th>Created By</th><th>Remarks</th><th>Action</th></tr></thead>
+                        <thead><tr><th>Manager</th><th>Process</th><th>New Counts (M / C / TL / MR)</th><th>Change Type</th><th>Effective From</th><th>Effective Until</th><th>Status</th><th>Created By</th><th>Remarks</th><th>Action</th></tr></thead>
                         <tbody>
                         <?php foreach ($scheduleRows as $schedule):
                             $plan = json_decode((string)$schedule['planned_counts_json'], true);
@@ -1139,9 +1160,10 @@ layout_header('Process Management');
                                 <td><?= e($schedule['manager_name'] ?? '—') ?></td>
                                 <td><?= e($schedule['process_name'] ?? '—') ?><br><small class="text-muted"><?= e($schedule['process_code'] ?? '') ?></small></td>
                                 <td><?= (int)($plan['maker'] ?? 0) ?> / <?= (int)($plan['checker'] ?? 0) ?> / <?= (int)($plan['tl'] ?? 0) ?> / <?= (int)($plan['mr'] ?? 0) ?></td>
+                                <td><?= !empty($schedule['effective_until']) ? 'Temporary' : 'Permanent' ?></td>
                                 <td><?= e($schedule['effective_from']) ?></td>
-                                <td><?= e($schedule['effective_until'] ?: '—') ?></td>
-                                <td><span class="badge <?= $schedule['status']==='pending'?'bg-warning text-dark':'bg-success' ?>"><?= e(ucfirst($schedule['status'])) ?></span></td>
+                                <td><?= e($schedule['effective_until'] ?: 'No end date') ?></td>
+                                <td><span class="badge <?= $schedule['status']==='pending'?'bg-warning text-dark':'bg-success' ?>"><?= e($schedule['status'] === 'pending' ? 'Upcoming' : 'Active') ?></span></td>
                                 <td><?= e($schedule['created_by_name'] ?? 'System') ?></td>
                                 <td><?= e($schedule['remarks'] ?? '') ?></td>
                                 <td>
@@ -1160,11 +1182,11 @@ layout_header('Process Management');
                                 </td>
                             </tr>
                         <?php endforeach; ?>
-                        <?php if (!$scheduleRows): ?><tr><td colspan="9" class="text-center text-muted">No pending or active plans.</td></tr><?php endif; ?>
+                        <?php if (!$scheduleRows): ?><tr><td colspan="10" class="text-center text-muted">No upcoming or active client changes.</td></tr><?php endif; ?>
                         </tbody>
                     </table>
                 </div>
-                <small class="text-muted">Future changes apply from the selected date. If an end date is entered, the previous approved counts are restored after that date. Only Admin and Super Admin can create or cancel these changes.</small>
+                <small class="text-muted">Permanent changes remain in effect from the selected date. Temporary changes run only between the selected start and end dates; after the end date, previous approved counts are restored and the schedule becomes Inactive. Only Admin and Super Admin can create or cancel these changes.</small>
             </div>
         </div>
     </div>
@@ -1436,6 +1458,28 @@ layout_header('Process Management');
         </div>
     </div>
 <script>
+(function () {
+    const permanent = document.getElementById('pmChangePermanent');
+    const temporary = document.getElementById('pmChangeTemporary');
+    const endWrap = document.getElementById('pmTemporaryEndDateWrap');
+    const endDate = document.getElementById('pmEffectiveUntil');
+    const startDate = document.querySelector('input[name="effective_from"]');
+    function updateChangeType() {
+        const isTemporary = !!(temporary && temporary.checked);
+        if (endWrap) endWrap.hidden = !isTemporary;
+        if (endDate) {
+            endDate.disabled = !isTemporary;
+            endDate.required = isTemporary;
+            if (!isTemporary) endDate.value = '';
+            if (startDate) endDate.min = startDate.value || endDate.min;
+        }
+    }
+    if (permanent) permanent.addEventListener('change', updateChangeType);
+    if (temporary) temporary.addEventListener('change', updateChangeType);
+    if (startDate) startDate.addEventListener('change', updateChangeType);
+    updateChangeType();
+})();
+
 document.querySelectorAll('.js-approved-part').forEach(function(input){
     input.addEventListener('input', function(){
         const row = input.closest('tr');
@@ -1458,5 +1502,52 @@ document.querySelectorAll('.js-bench-percent').forEach(function(input){
         if(output) output.textContent=String(count);
     });
 });
+
+
+// Update only the schedule panel when its Manager / Process dropdown changes.
+// This keeps the rest of Process Management on screen and avoids a full-page reload.
+document.addEventListener('change', async function(event){
+    const select = event.target;
+    if (!select || !select.classList || !select.classList.contains('js-schedule-selector')) return;
+
+    const form = select.closest('form');
+    const panel = document.querySelector('#pmSchedulePanel .accordion-body');
+    if (!form || !panel) return;
+
+    const url = new URL(form.action, window.location.href);
+    const managerSelect = form.querySelector('[name="schedule_manager_id"]');
+    const processSelect = form.querySelector('[name="schedule_process_id"]');
+    url.searchParams.set('schedule_manager_id', managerSelect ? managerSelect.value : '');
+    if (select.name === 'schedule_manager_id') {
+        url.searchParams.delete('schedule_process_id');
+    } else if (processSelect && processSelect.value) {
+        url.searchParams.set('schedule_process_id', processSelect.value);
+    } else {
+        url.searchParams.delete('schedule_process_id');
+    }
+
+    const oldMarkup = panel.innerHTML;
+    panel.setAttribute('aria-busy', 'true');
+    try {
+        const response = await fetch(url.toString(), {
+            method: 'GET',
+            headers: {'X-Requested-With': 'XMLHttpRequest'}
+        });
+        if (!response.ok) throw new Error('Unable to load Manager / Process options.');
+        const html = await response.text();
+        const parsed = new DOMParser().parseFromString(html, 'text/html');
+        const updatedPanel = parsed.querySelector('#pmSchedulePanel .accordion-body');
+        if (!updatedPanel) throw new Error('Schedule panel was not found in the response.');
+        panel.innerHTML = updatedPanel.innerHTML;
+        window.history.replaceState({}, '', url.toString());
+    } catch (error) {
+        panel.innerHTML = oldMarkup;
+        console.error(error);
+        window.alert('Manager / Process options could not be refreshed. Please try again.');
+    } finally {
+        panel.removeAttribute('aria-busy');
+    }
+});
+
 </script>
 <?php layout_footer(); ?>
